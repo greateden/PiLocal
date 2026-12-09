@@ -3,6 +3,7 @@ import { emitKeypressEvents } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { getJSON } from './telemetry.mjs';
+import { nextCoolingMode, toggleCoolingMode } from './cooling.mjs';
 
 import { layout, names, webURL } from './dashboard.mjs';
 export { render } from './dashboard.mjs';
@@ -22,6 +23,7 @@ export function dispatchKey(key, actions) {
   if (name === 'o') return actions.open();
   if (name === 'd') return actions.details();
   if (name === 'c') return actions.cooling();
+  if (name === 'f') return actions.toggleCooling?.();
   if (name === 'h' || key?.sequence === '?') return actions.help();
   if (name === 'escape') return actions.closeHelp();
   if (['up', 'down', 'pageup', 'pagedown', 'home', 'end'].includes(name)) return actions.scroll(name);
@@ -75,7 +77,7 @@ async function main() {
     ['iTerm.app', 'WezTerm', 'vscode', 'Hyper'].includes(terminal) ||
     Boolean(process.env.VTE_VERSION) || Boolean(process.env.WT_SESSION));
   let detailed = false, help = false, snapshot, system = {}, openError = '', coolingError;
-  let modelMenu, modelPending = false, modelRevision = 0;
+  let modelMenu, modelPending = false, snapshotRevision = 0, coolingPending = false;
   let modelMessage = '', modelTone;
   let offset = 0, pageSize = 1, previous = [], alternate = false, rawModeSet = false;
   const wasRaw = Boolean(input.isRaw), wasFlowing = input.readableFlowing === true;
@@ -116,7 +118,7 @@ async function main() {
       if (response.status === 404) throw new Error('Controller update required.');
       const result = await response.json();
       if (!response.ok) throw new Error(result.error?.message ?? 'Model operation failed.');
-      modelRevision++;
+      snapshotRevision++;
       snapshot = { ...snapshot, ...result, modelOperation: null };
       modelMessage = names[role] + (action === 'load' ? ' loaded.' : ' unloaded. Requests held until reload.');
       modelTone = 'green';
@@ -158,6 +160,25 @@ async function main() {
     draw();
     return true;
   }
+  async function changeCooling(mode) {
+    if (coolingPending || !snapshot?.cooling) return;
+    coolingPending = true;
+    try {
+      const response = await fetch(ctl + '/cooling?' + new URLSearchParams({ mode }), {
+        method: 'POST', signal: AbortSignal.any([stop.signal, AbortSignal.timeout(15000)]),
+      });
+      const cooling = await response.json();
+      if (!response.ok) throw new Error(cooling.error?.message ?? 'Could not change cooling mode.');
+      snapshotRevision++;
+      coolingError = undefined;
+      snapshot = { ...snapshot, cooling };
+    } catch (error) {
+      coolingError = error.message;
+    } finally {
+      coolingPending = false;
+      draw();
+    }
+  }
   const actions = {
     quit, modelKey,
     models: () => {
@@ -167,19 +188,8 @@ async function main() {
     },
     open: () => { void openPiWeb().then((error) => { openError = error; draw(); }); },
     details: () => { detailed = !detailed; help = false; changeView(); },
-    cooling: () => {
-      const modes = ['default', 'smart', 'max'];
-      const mode = modes[(modes.indexOf(snapshot?.cooling?.mode) + 1) % modes.length];
-      void fetch(ctl + '/cooling?' + new URLSearchParams({ mode }), { method: 'POST' })
-        .then(async (response) => {
-          const cooling = await response.json();
-          if (!response.ok) throw new Error(cooling.error?.message ?? 'Could not change cooling mode.');
-          coolingError = undefined;
-          snapshot = { ...snapshot, cooling };
-          draw();
-        })
-        .catch((error) => { coolingError = error.message; draw(); });
-    },
+    cooling: () => { void changeCooling(nextCoolingMode(snapshot?.cooling?.mode)); },
+    toggleCooling: () => { void changeCooling(toggleCoolingMode(snapshot?.cooling)); },
     help: () => { help = !help; changeView(); },
     closeHelp: () => { if (help || detailed) { help = false; detailed = false; changeView(); } },
     scroll: (name) => {
@@ -209,7 +219,7 @@ async function main() {
     let nextSystem = 0, lastPid;
     while (!stop.signal.aborted) {
       const started = performance.now();
-      const revision = modelRevision;
+      const revision = snapshotRevision;
       const [state, web] = await Promise.all([
         getJSON(ctl + '/monitor', 1100), getJSON(webURL + 'api/agent/running'),
       ]);
@@ -219,7 +229,7 @@ async function main() {
         lastPid = pidKey;
         nextSystem = started + 5000;
       }
-      if (revision === modelRevision) snapshot = state;
+      if (revision === snapshotRevision) snapshot = state;
       system.webReachable = web !== null;
       system.web = Array.isArray(web?.runningSessionIds) ? web.runningSessionIds.length : null;
       draw();

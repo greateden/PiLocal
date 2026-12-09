@@ -1,7 +1,39 @@
 import { createConnection } from 'node:net';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const socketPath = '/var/run/thermalforge.sock';
+const exec = promisify(execFile);
+
+export const coolingModes = Object.freeze(['adaptive', 'default', 'smart', 'max']);
+
+// pmset -g reports the settings for the active power source. Recent Macs
+// expose powermode (0 automatic, 1 low, 2 high); older Macs use lowpowermode.
+export function parseLowPowerMode(output) {
+  const mode = /^\s*powermode[ \t]+([012])[ \t]*$/m.exec(output);
+  if (mode) return mode[1] === '1';
+  const low = /^\s*lowpowermode[ \t]+([01])[ \t]*$/m.exec(output);
+  return low ? low[1] === '1' : null;
+}
+
+async function readLowPowerMode() {
+  const { stdout } = await exec('/usr/bin/pmset', ['-g'], { timeout: 1000 });
+  return parseLowPowerMode(stdout);
+}
+
+export function effectiveCoolingMode(mode, lowPowerMode) {
+  // Unknown power state safely leaves fan control with macOS.
+  return mode === 'adaptive' ? (lowPowerMode === false ? 'smart' : 'default') : mode;
+}
+
+export function nextCoolingMode(mode) {
+  return coolingModes[(coolingModes.indexOf(mode) + 1) % coolingModes.length];
+}
+
+export function toggleCoolingMode(status) {
+  return (status?.effectiveMode ?? status?.mode) === 'default' ? 'smart' : 'default';
+}
 
 // ThermalForge v0.2's versioned socket API. A supervised hold lets its
 // watchdog restore Apple Auto when this controller stops sending heartbeats.
@@ -49,13 +81,15 @@ const isMax = (fans) => fans.length > 0 && fans.every((fan) =>
 const isAuto = (fans) => fans.length > 0 && fans.every((fan) => fan.mode === 'auto');
 
 export class Cooling {
-  status = { mode: 'smart', fans: [], fanRPM: [], temperatureC: null, rampVerified: false, error: null, ready: false };
+  status = { mode: 'adaptive', effectiveMode: 'default', lowPowerMode: null, fans: [], fanRPM: [], temperatureC: null, rampVerified: false, error: null, ready: false };
+  nextPowerCheck = 0;
   idleSince = Date.now();
   pending = Promise.resolve();
   held = false;
 
-  constructor(report) {
+  constructor(report = () => {}, readPowerMode = readLowPowerMode) {
     this.report = report;
+    this.readPowerMode = readPowerMode;
   }
 
   serial(operation) {
@@ -109,12 +143,30 @@ export class Cooling {
         throw error;
       }
       if (rampError) throw rampError;
+      await this.refreshPowerMode(true);
       this.status = { ...this.status, ready: true, error: null };
     });
   }
 
+  async refreshPowerMode(force = false) {
+    const { mode } = this.status;
+    if (mode !== 'adaptive') {
+      this.status = { ...this.status, effectiveMode: mode, lowPowerMode: null };
+      return;
+    }
+    if (!force && Date.now() < this.nextPowerCheck) return;
+    this.nextPowerCheck = Date.now() + 5000;
+    let lowPowerMode = null;
+    try {
+      const detected = await this.readPowerMode();
+      if (typeof detected === 'boolean') lowPowerMode = detected;
+    } catch { /* unknown: keep Apple Auto, without blocking inference */ }
+    this.status = { ...this.status, lowPowerMode, effectiveMode: effectiveCoolingMode(mode, lowPowerMode) };
+  }
+
   async reconcile() {
-    const { mode, fans, temperatureC } = this.status;
+    await this.refreshPowerMode();
+    const { effectiveMode: mode, fans, temperatureC } = this.status;
     const idle = Date.now() - this.idleSince;
     const hold = mode === 'max' || (mode === 'smart' && (this.busy ||
       (this.held && (idle < 2000 || (temperatureC > 75 && idle < 180000)))));
@@ -146,7 +198,9 @@ export class Cooling {
 
   select(mode) {
     return this.serial(async () => {
+      if (!coolingModes.includes(mode)) throw new Error('Unsupported cooling mode: ' + mode);
       this.status = { ...this.status, mode };
+      this.nextPowerCheck = 0;
       return this.reconcile();
     });
   }
