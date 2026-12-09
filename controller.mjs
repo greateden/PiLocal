@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { Telemetry } from './telemetry.mjs';
-import { Cooling } from './cooling.mjs';
+import { Cooling, coolingModes } from './cooling.mjs';
 
 const root = import.meta.dirname;
 const roles = JSON.parse(readFileSync(join(root, 'roles.json')));
@@ -625,8 +625,8 @@ const server = createServer(async (req, res) => {
   if (method === 'POST' && route?.startsWith('/cooling?')) {
     const query = new URLSearchParams(route.slice('/cooling?'.length));
     const mode = query.get('mode');
-    if (!['default', 'smart', 'max'].includes(mode)) {
-      return reply(res, 400, { error: { message: 'Cooling mode must be default, smart or max.' } });
+    if (!coolingModes.includes(mode)) {
+      return reply(res, 400, { error: { message: 'Cooling mode must be adaptive, default, smart or max.' } });
     }
     if (shuttingDown || !cooling.status.ready) {
       return reply(res, 503, { error: { message: cooling.status.error ?? 'Cooling is unavailable.' } });

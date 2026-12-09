@@ -8,12 +8,15 @@ Launch from a terminal while the local services are already running:
 
 With the controller idle, run `node monitor.acceptance.mjs` for a read-only smoke check. It refuses to run while controller requests are active or queued.
 
-The monitor itself is passive: it reads the controller and Pi Web local GET endpoints and periodically reads macOS pressure, swap, and backend process RSS. It never submits inference, loads a model, or starts/reloads a service. `O` only runs macOS `open` for the displayed Pi Web URL. If Pi Web is unreachable, the dashboard reports that instead of starting it.
+Apart from explicit model and cooling keyboard controls, the monitor is passive: it reads the controller and Pi Web local GET endpoints and periodically reads macOS pressure, swap, and backend process RSS. It never submits inference or starts/reloads a service. Model and cooling changes are explicit user actions. `O` only runs macOS `open` for the displayed Pi Web URL. If Pi Web is unreachable, the dashboard reports that instead of starting it.
 
 ## Keyboard
 
 - `O`: Open Pi Web in the default browser.
 - `D`: Toggle the model cards and request diagnostics.
+- `L`: Open model management.
+- `F`: Toggle Apple Auto ↔ Smart Max immediately (manual override).
+- `C`: Cycle Adaptive → Apple Auto → Smart Max → Max → Adaptive. Adaptive follows the active macOS Low Power Mode and is selected at controller startup. Switching modes does not reload models. The dashboard shows the selected policy and effective mode.
 - `H` or `?`: Show metric definitions; press `H`, `?`, or `Esc` to return.
 - `↑`, `↓`, `PgUp`, `PgDn`, `Home` and `End` scroll overflowing views.
 - `Q` or `Ctrl-C`: Quit. Terminal raw mode, cursor, and alternate screen are restored.

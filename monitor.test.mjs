@@ -228,16 +228,18 @@ test('unchanged frames emit no bytes and a change touches only its row', () => {
 
 test('keyboard shortcuts dispatch browser, view, help, and quit actions', () => {
   const called = [];
-  const actions = Object.fromEntries(['open', 'details', 'models', 'help', 'closeHelp', 'quit']
+  const actions = Object.fromEntries(['open', 'details', 'models', 'help', 'closeHelp', 'quit', 'cooling', 'toggleCooling']
     .map((name) => [name, () => called.push(name)]));
   dispatchKey({ name: 'o' }, actions);
   dispatchKey({ name: 'd' }, actions);
   dispatchKey({ name: 'l', shift: true }, actions);
   dispatchKey({ sequence: '?' }, actions);
   dispatchKey({ name: 'escape' }, actions);
+  dispatchKey({ name: 'c' }, actions);
+  dispatchKey({ name: 'f' }, actions);
   dispatchKey({ name: 'q' }, actions);
   dispatchKey({ name: 'c', ctrl: true }, actions);
-  assert.deepEqual(called, ['open', 'details', 'models', 'help', 'closeHelp', 'quit', 'quit']);
+  assert.deepEqual(called, ['open', 'details', 'models', 'help', 'closeHelp', 'cooling', 'toggleCooling', 'quit', 'quit']);
 });
 
 test('model overlay shows suspended requests and swap confirmation in a narrow terminal', () => {
@@ -253,4 +255,13 @@ test('model overlay shows suspended requests and swap confirmation in a narrow t
     assert.ok(frame.includes(text), text);
   }
   assert.ok(frame.split('\n').every((line) => visibleWidth(line) <= 42));
+});
+
+test('dashboard reports selected and effective adaptive cooling', () => {
+  const s = dashboardState();
+  s.cooling = { mode: 'adaptive', effectiveMode: 'default', lowPowerMode: true, fans: [] };
+  assert.match(render(s, {}, 120, 40), /Adaptive → Apple Auto \(Low Power\)/);
+  s.cooling.lowPowerMode = false;
+  s.cooling.effectiveMode = 'smart';
+  assert.match(render(s, {}, 120, Infinity, false, { detailed: true }), /Adaptive → Smart Max \(Normal\/High\)/);
 });
