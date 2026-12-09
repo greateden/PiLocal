@@ -1,0 +1,54 @@
+{
+  "flash": {
+    "repository": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+    "revision": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
+    "modelPath": "/Users/liyitian/Models/.cache/pi-local/splash/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+    "mmprojPath": "/Users/liyitian/Models/.cache/pi-local/splash/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+    "draftModelPath": "/Users/liyitian/Models/.cache/qwegn/models/Qwen3.8-Flash-Next-DFlash2",
+    "modelId": "flash",
+    "artifactFingerprint": "sha256:be45f469b5939f98250369f017fb4e771d431ab73128cfb076dc6fd1a548abca",
+    "backend": "splash",
+    "backendVersion": "1.8.0",
+    "binaryPath": "/opt/homebrew/bin/splash",
+    "kvFormat": "bf16",
+    "stateFormat": "fp32",
+    "cachedStates": "exact",
+    "cacheHistorySpacing": "4K",
+    "ssdCacheLimit": "16G",
+    "port": 30144,
+    "cap": 1,
+    "context": 262144,
+    "input": 245760,
+    "output": 16384,
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0
+    },
+    "thinking": true,
+    "reasoningEffort": "xhigh"
+  },
+  "qwen": {
+    "repository": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "revision": "b2ba2a33a33b9885ec2795ad418bcf54735499d1",
+    "modelPath": "/Users/liyitian/Models/PiLocal-Qwen4-35B-A3B-oQ4e-MTP-b2ba2a33a33b9885ec2795ad418bcf54735499d1",
+    "backend": "omlx",
+    "backendVersion": "0.8.6rc1",
+    "port": 30145,
+    "cap": 2,
+    "context": 262144,
+    "input": 253952,
+    "output": 8192,
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "repetition_penalty": 1.0,
+      "frequency_penalty": 0.0,
+      "presence_penalty": 0.0
+    },
+    "thinking": true
+  }
+}

@@ -1,0 +1,48 @@
+
+# Model weights
+weights/
+models/
+*.safetensors
+*.gguf
+*.qwp
+*.qlsa
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Dependencies and local runtimes
+node_modules/
+venv/
+.venv/
+__pycache__/
+*.pyc
+bin/
+
+# Runtime state and private sessions
+state/
+logs/
+output/
+.cache/
+pi-agent/
+*.log
+*.jsonl
+*.sqlite*
+*.db
+*.tgz
+*.tar.gz
+*.zip
+*.dmg
+
+# Credentials and local configuration
+.env
+.env.*
+*.pem
+*.key
+auth.json
+credentials.json
+secrets.json
+
+# macOS
+.DS_Store

@@ -1,0 +1,56 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const root = import.meta.dirname;
+const source = join(homedir(), '.pi/agent');
+const agent = join(root, 'pi-agent');
+const extensions = join(agent, 'extensions');
+const { flash, qwen } = JSON.parse(readFileSync(join(root, 'roles.json')));
+mkdirSync(extensions, { recursive: true, mode: 0o700 });
+for (const name of ['auth.json', 'models-store.json', 'sessions', 'bin', 'trust.json',
+  'skills', 'prompts', 'themes', 'AGENTS.md', 'packages', 'plugins']) {
+  const original = join(source, name);
+  const destination = join(agent, name);
+  if (existsSync(original) && !existsSync(destination)) symlinkSync(original, destination);
+}
+for (const name of readdirSync(join(source, 'extensions'))) {
+  const destination = join(extensions, name);
+  if (!existsSync(destination)) symlinkSync(join(source, 'extensions', name), destination);
+}
+const extension = join(extensions, 'local-qwen-delegation.ts');
+if (!existsSync(extension)) symlinkSync(join(root, 'delegation.ts'), extension);
+const models = JSON.parse(readFileSync(join(source, 'models.json')));
+for (const [key, value] of Object.entries(models.providers)) {
+  if (!Array.isArray(value.models)) continue;
+  if (!value.models.length) delete models.providers[key];
+}
+models.providers['pi-local'] = {
+  baseUrl: 'http://127.0.0.1:30143/v1', apiKey: 'local-loopback',
+  api: 'openai-completions',
+  compat: { supportsStore: false, supportsDeveloperRole: false, supportsUsageInStreaming: false,
+    supportsReasoningEffort: true, thinkingFormat: 'qwen',
+    maxTokensField: 'max_tokens', sendSessionAffinityHeaders: true },
+  models: [{
+    id: 'flash', name: 'Qwen3.8 Flash-Next · 本地', reasoning: true, input: ['text'],
+    contextWindow: flash.context, maxTokens: flash.output,
+    thinkingLevelMap: { minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' },
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  }],
+};
+const localModels = join(agent, 'models.json');
+// Retain providers added from this browser between starts too.
+if (existsSync(localModels)) {
+  for (const [key, value] of Object.entries(JSON.parse(readFileSync(localModels)).providers)) {
+    if (Object.hasOwn(models.providers, key)) continue;
+    models.providers[key] = value;
+  }
+}
+const settings = JSON.parse(readFileSync(join(source, 'settings.json')));
+Object.assign(settings, { defaultProvider: 'pi-local', defaultModel: 'flash', defaultThinkingLevel: 'xhigh' });
+settings.compaction ??= {};
+settings.compaction.modelOverrides ??= {};
+settings.compaction.modelOverrides['pi-local/flash'] = { reserveTokens: flash.output, keepRecentTokens: 24000 };
+settings.compaction.modelOverrides['pi-local/qwen'] = { reserveTokens: qwen.output, keepRecentTokens: 24000 };
+writeFileSync(localModels, JSON.stringify(models, null, 2) + '\n', { mode: 0o600 });
+writeFileSync(join(agent, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 });

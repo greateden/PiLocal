@@ -1,0 +1,137 @@
+#!/bin/zsh
+set -eu
+umask 077
+root=${0:A:h}
+cd "$root"
+domain="gui/$(id -u)"
+controller=local.pi-models.controller
+web=local.pi-models.web
+node=/opt/homebrew/bin/node
+url=http://127.0.0.1:30142
+api=http://127.0.0.1:30143
+export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+launch_file() {
+  "$node" - "$root" "$1" <<'NODE'
+const { writeFileSync } = require('node:fs');
+const [root, label] = process.argv.slice(2);
+const web = label.endsWith('.web');
+const args = web ? ['/opt/homebrew/bin/node', '/opt/homebrew/bin/pi-web', '--hostname', '127.0.0.1',
+  '--port', '30142', '--no-open'] : ['/opt/homebrew/bin/node', root + '/controller.mjs'];
+const env = { PATH: process.env.PATH, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1' };
+if (web) Object.assign(env, { PI_CODING_AGENT_DIR: root + '/pi-agent',
+  PI_WEB_SKIP_VERSION_CHECK: '1', PI_OFFLINE: '1' });
+const safe = (x) => x.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+const s = (x) => '<string>' + safe(x) + '</string>';
+const field = (k, v) => '<key>' + k + '</key>' + v;
+const log = root + '/logs/' + (web ? 'pi-web' : 'controller') + '.stderr';
+const fields = [
+  field('Label', s(label)), field('ProgramArguments', '<array>' + args.map(s).join('') + '</array>'),
+  field('WorkingDirectory', s(web ? require('node:os').homedir() + '/Projects' : root)),
+  field('EnvironmentVariables', '<dict>' + Object.entries(env).map(([k,v]) => field(k,s(v))).join('') + '</dict>'),
+  field('StandardOutPath', s(log)), field('StandardErrorPath', s(log)),
+  field('RunAtLoad', '<true/>'), field('ExitTimeOut', '<integer>20</integer>')
+];
+writeFileSync(root + '/state/' + label + '.plist', '<?xml version="1.0" encoding="UTF-8"?>\n' +
+  '<plist version="1.0"><dict>' + fields.join('\n') + '</dict></plist>\n', { mode: 0o600 });
+NODE
+}
+start_job() {
+  if ! launchctl print "$domain/$1" >/dev/null 2>&1; then
+    launch_file "$1"
+    launchctl bootstrap "$domain" "$root/state/$1.plist"
+  elif ! launchctl print "$domain/$1" | /usr/bin/grep -q 'state = running'; then
+    launchctl kickstart "$domain/$1"
+  fi
+}
+stop_job() {
+  if launchctl print "$domain/$1" >/dev/null 2>&1; then
+    launchctl bootout "$domain/$1"
+  fi
+}
+prepare_cooling() {
+  local probe_exit
+  if "$node" "$root/cooling.mjs" probe; then return 0; else probe_exit=$?; fi
+  if [[ "$probe_exit" != 2 ]]; then return "$probe_exit"; fi
+  local installer="$root/bin/thermalforge"
+  if [[ ! -x "$installer" ]]; then
+    print -u2 -r -- "ThermalForge installer is missing at $installer. See PRODUCTION_RELIABILITY.md."
+    return 1
+  fi
+  print -u2 -r -- 'ThermalForge needs its privileged fan helper. Authorise the helper installation to continue.'
+  /usr/bin/sudo -k -p 'ThermalForge helper administrator password (%u): ' -- "$installer" install || return $?
+  "$node" "$root/cooling.mjs" probe
+}
+case "${1:-}" in
+  start)
+    if (( EUID == 0 )); then
+      print -u2 -r -- 'Start PiLocal as your normal user. Only the ThermalForge helper runs as root.'
+      exit 1
+    fi
+    prepare_cooling
+    "$node" "$root/prepare-pi.mjs"
+    start_job "$controller"
+    start_job "$web"
+    for i in {1..120}; do
+      if snapshot=$(curl -fsS "$api/status" 2>/dev/null); then
+        if "$node" -e '
+          const { phase, suspension, cooling, lastError } = JSON.parse(process.argv[1]);
+          const error = cooling?.error || (phase === "error" && lastError);
+          if (error) { console.error(error); process.exit(2); }
+          if (!cooling || !Object.hasOwn(cooling, "ready")) {
+            console.error("PiLocal is running its previous controller. Stop it before starting this version.");
+            process.exit(2);
+          }
+          process.exit(cooling.ready && (phase === "flash ready" || phase === "suspended" ||
+            phase === "qwen ready" && suspension?.roles.includes("flash")) ? 0 : 1);
+        ' "$snapshot"; then
+          if curl -fsS "$url/" >/dev/null 2>&1; then
+            print -r -- "$url"
+            exit 0
+          fi
+        elif [[ $? == 2 ]]; then
+          exit 1
+        fi
+      fi
+      sleep 1
+    done
+    print -u2 -r -- "服务启动超时。运行 $root/service status 检查日志。"
+    exit 1 ;;
+  monitor) exec "$node" "$root/monitor.mjs" ;;
+  status)
+    curl -fsS "$api/status" | /usr/bin/python3 -m json.tool --no-ensure-ascii
+    curl -fsS -o /dev/null "$url/" && print -r -- "Pi Web $url" ;;
+  stop)
+    check_cooling=0
+    if curl -fsS "$api/status" 2>/dev/null | "$node" -e '
+      try {
+        const { cooling } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+        process.exit(cooling && Object.hasOwn(cooling, "ready") ? 0 : 1);
+      } catch { process.exit(1); }
+    '; then check_cooling=1; fi
+    stop_job "$web"
+    stop_job "$controller"
+    for i in {1..30}; do
+      if ! curl -fsS "$api/status" >/dev/null 2>&1 && ! curl -fsS "$url/" >/dev/null 2>&1; then
+        if (( check_cooling )); then "$node" "$root/cooling.mjs" check-auto; fi
+        exit 0
+      fi
+      sleep 1
+    done
+    print -u2 -r -- '服务端口仍在监听'
+    exit 1 ;;
+  ask|load)
+    action=$1
+    role=${2:?请使用 flash 或 qwen}
+    case "$role" in flash|qwen) ;; *) exit 2 ;; esac
+    if [[ "$action" == load ]]; then
+      prompt='Reply OK.'
+      budget=4
+    else
+      prompt=${3:?请输入提示词}
+      budget=0
+    fi
+    "$node" -e 'const [model,prompt,budget]=process.argv.slice(1); console.log(JSON.stringify({model,messages:[{role:"user",content:prompt}],...(Number(budget)?{max_tokens:Number(budget)}:{})}))' "$role" "$prompt" "$budget" |
+      curl --fail-with-body -sS -H 'Content-Type: application/json' --data-binary @- "$api/v1/chat/completions"
+    print ;;
+  *) print -u2 -r -- "用法 $root/service {start|status|monitor|stop|ask <flash|qwen> <提示词>|load <flash|qwen>}"; exit 2 ;;
+esac
