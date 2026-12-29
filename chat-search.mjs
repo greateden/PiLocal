@@ -2,6 +2,7 @@
 // a pre-planned alternative, never supply new outbound text or destinations.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { gate } from './power.mjs';
 
@@ -52,7 +53,7 @@ function calendarQuery(text) {
 }
 
 const unavailable='I couldn’t verify this search. Try a public HTTPS page, reuse saved sources or choose Web off.';
-export async function retrieve({question,query,mode,complete,lookup,id,signal,last,progress}) {
+export async function retrieve({question,query,mode,complete,lookup,id,signal,last,progress,diverse}) {
   if (query) return lookup(query.includes('://')?query:calendarQuery(query)||query,question,signal);
   if (mode==='off') return {sources:[]};
   if (question.length>600 || sensitive.test(question) || offline.test(question)) {
@@ -90,8 +91,8 @@ export async function retrieve({question,query,mode,complete,lookup,id,signal,la
     }
     finally { lookupBudget-=performance.now()-started; }
     if (!result.sources.length) continue;
-    let verdict='ENOUGH';
-    if (!i && choices.length>1) {
+    let verdict=diverse?'MORE':'ENOUGH';
+    if (!diverse && !i && choices.length>1) {
       progress?.('Checking '+result.provider+' sources on this Mac…');
       const evidence=result.sources.map(s=>[s.title,s.passage.slice(0,1600)]);
       verdict=await decision(complete,id,signal,
@@ -122,16 +123,16 @@ async function deviceForRanking(signal) {
   const {stdout}=await run('/opt/homebrew/bin/macmon',['pipe','-s','1','-i','200'],{signal,timeout:2500});
   const sample=JSON.parse(stdout);
   const check=gate(sample.battery_plugged?'day':'battery',sample);
-  if (!check.error && !check.wait) return sample.battery_plugged?'ac':'battery';
+  if (!check.error && !check.wait) return status.power.energyMode==='low' ? null : sample.battery_plugged?'ac':'battery';
 }
 
-export async function localEvidence(documents,question,signal,cpu) {
+export async function localEvidence(documents,question,signal,cpu,audit=false,diverse=false) {
   if (!Array.isArray(documents) || !documents.length || documents.length>4 ||
       documents.some(d=>typeof d?.name!=='string' || !/^[^/\\\x00-\x1f]{1,180}$/u.test(d.name) ||
       typeof d.text!=='string' || !d.text.trim() || d.text.includes('\0')) ||
       documents.reduce((sum,d)=>sum+Buffer.byteLength(d.text),0)>64000)
     invalid('Choose up to four UTF-8 text files totalling at most 64 KB.');
-  const tryRank=!cpu && !ranking && documents.reduce((n,d)=>n+d.text.length,0)>1200;
+  const tryRank=!cpu && !diverse && !audit && existsSync(join(root,'venv/bin/python')) && !ranking && documents.reduce((n,d)=>n+d.text.length,0)>1200;
   if (tryRank) ranking=true;
   try {
     const device=tryRank ? await deviceForRanking(signal).catch(()=>null) : null;
@@ -144,7 +145,7 @@ export async function localEvidence(documents,question,signal,cpu) {
           reject(Object.assign(Error('Local reading failed. Try a smaller text file.'),{status:422}));
         });
       proc.stdin.on('error',()=>{});
-      proc.stdin.end(JSON.stringify({documents,question,device:device||null}));
+      proc.stdin.end(JSON.stringify({documents,question,audit,diverse,device:device||null}));
     });
   } finally { if (tryRank) ranking=false; }
 }

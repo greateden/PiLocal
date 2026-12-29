@@ -89,6 +89,17 @@ function format(el,turn) {
       } else inline(el,lines[n]+(n+1<lines.length?'\n':''));
     }
   }
+  if (turn.checkWarning) el.append(make('p',turn.checkWarning,'warning'));
+  if (turn.arithmetic) {
+    const details=make('details');
+    details.append(make('summary','CPU arithmetic · check assumptions'),make('pre',JSON.stringify(turn.arithmetic,null,2)));
+    el.append(details);
+  }
+  if (turn.audit) {
+    const details=make('details');
+    details.append(make('summary','Whole table · CPU check · all rows'),make('pre',JSON.stringify(turn.audit,null,2)));
+    el.append(details);
+  }
   if (turn.notice) el.append(make('p',turn.notice,'warning'));
   if (turn.searches?.length) el.append(make('small','Searched · '+turn.searches.join(' → '),'trace'));
   if (turn.sources.length) {
@@ -112,6 +123,8 @@ function append(turn,i,streaming=false) {
   if (streaming) return answer;
   format(answer,turn);
   const meta=[turn.model,turn.level==='none'?'instant':turn.level];
+  if (turn.strategy && turn.strategy!=='standard') meta.push(turn.strategy+' · '+turn.steps.join(' → '));
+  if (turn.calls) meta.push(turn.calls+(turn.calls===1?' call':' calls'));
   if (turn.elapsedMs) meta.push((turn.elapsedMs/1000).toFixed(1)+'s');
   if (turn.omitted) meta.push(turn.omitted+' earlier turns outside context');
   const row=make('footer');
@@ -137,6 +150,11 @@ function append(turn,i,streaming=false) {
     const retry=make('button','Edit and retry');
     retry.onclick=()=>{ $('question').value=turn.question; web(turn.search || (turn.query?'force':'off'),turn.reuse); $('query').value=turn.query; $('question').focus(); };
     row.append(retry);
+    if (turn.strategy==='persistent' && i===doc.turns.length-1) {
+      const resume=make('button','Resume offline');
+      resume.onclick=()=>send(true);
+      row.append(resume);
+    }
   }
   $('messages').append(row);
 }
@@ -193,6 +211,7 @@ async function select(id) {
   try {
     doc=id ? await (await api('/api/chat?id='+encodeURIComponent(id))).json() : {revision:0,turns:[]};
     $('question').value='';
+    $('strategy').value=doc.turns.at(-1)?.strategy || 'standard';
     web(doc.turns.at(-1)?.search==='off'?'off':'auto');
     remember(id);
     render();
@@ -223,19 +242,22 @@ $('question').onkeydown=e=>{
 };
 document.querySelector('form').onsubmit=async e=>{
   e.preventDefault();
-  if (busy || !$('question').value.trim()) return;
+  return send(false);
+};
+async function send(resume) {
+  if (busy || (!resume && !$('question').value.trim())) return;
   request=new AbortController();
   lock(true);
   const question=$('question').value;
   const query=$('query').value;
-  const search=$('web').value;
-  const files=[...$('files').files];
+  const search=resume?'off':$('web').value;
+  const files=resume?[]:[...$('files').files];
   status(files.length?'Reading on this Mac…':query?'Reading public pages…':search==='off'?'Waiting for the local model…':'Checking sources with the local model…');
   try {
     const documents=files.length ? await Promise.all(files.map(async f=>({
       name:f.name,text:new TextDecoder('utf-8',{fatal:true}).decode(await f.arrayBuffer())
     }))) : undefined;
-    const r=await api('/api/chat',{...post({question,query,reuse,search,documents,progress:true,effort:$('level').value}),signal:request.signal});
+    const r=await api('/api/chat',{...post(resume?{resume:true,progress:true}:{question,query,reuse,search,documents,progress:true,strategy:$('strategy').value,effort:$('level').value}),signal:request.signal});
     let pending='',answer,done;
     for await (const chunk of r.body.pipeThrough(new TextDecoderStream())) {
       const lines=(pending+chunk).split('\n');

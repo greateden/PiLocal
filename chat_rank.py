@@ -79,7 +79,7 @@ def chunks(doc):
         start = end-100 if not text[end-1].isspace() else end
 
 
-def rank(question, docs, device):
+def rank(question, docs, device, diverse=False):
     parts = [part for d in docs for part in chunks(d)]
     texts = [p[2] for p in parts]
     scores = lexical(question, texts)
@@ -91,6 +91,22 @@ def rank(question, docs, device):
     if len(order) <= 3:
         order.sort()
         method = 'full text'
+    elif diverse and scores[order[0]]:
+        # Greedy coverage. Keep the best hit, then prefer complementary
+        # passages and new documents over near copies of the same excerpt.
+        seen, files, selected = set(), set(), []
+        features = [tokens(t) for t in texts]
+        for _ in range(3):
+            def gain(i):
+                novelty = len(features[i] - seen) / max(1, len(features[i]))
+                return scores[i] ** .5 * (.1 + novelty + .5 * (parts[i][0] not in files))
+            i = max(order, key=gain)
+            selected.append(i)
+            order.remove(i)
+            seen.update(features[i])
+            files.add(parts[i][0])
+        order = selected
+        method = 'keyword coverage'
     elif device and (scores[order[0]] < 2 or scores[order[1]] >= scores[order[0]] * .75):
         try:
             # No embedding index on disk. Bound GPU work even for large uploads.
@@ -118,8 +134,25 @@ def rank(question, docs, device):
     return dict(provider='Local · '+method, sources=sources, coverageWarning=warning)
 
 
+def table_check(text):
+    """Recognise only explicit column conventions. Never infer an ID or a filter."""
+    from claim_check import check
+    names = text.splitlines()[0].replace("\t", ",").split(",")
+    if {"id", "before", "after"} <= set(names):
+        request = dict(kind="paired", unit="id", x="before", y="after")
+    elif {"id", "split"} <= set(names):
+        request = dict(kind="overlap", unit="id", x="split")
+    else:
+        return None
+    return check(request, text)
+
+
 if __name__ == '__main__':
     import json
     import sys
     data = json.load(sys.stdin)
-    print(json.dumps(rank(data['question'], data['documents'], data['device']), ensure_ascii=False))
+    docs = data['documents']
+    result = rank(data['question'], docs, data['device'], data.get('diverse'))
+    if data.get('audit') and len(docs) == 1:
+        result['audit'] = table_check(docs[0]['text'])
+    print(json.dumps(result, ensure_ascii=False))

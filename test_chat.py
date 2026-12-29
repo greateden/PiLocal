@@ -237,3 +237,27 @@ class PublicReading(unittest.TestCase):
         self.assertNotIn('indexed',data['sources'][0])
         self.assertIn('current',data['sources'][0]['passage'])
         self.assertNotIn('Obsolete',data['sources'][0]['passage'])
+
+
+class ProfileEvidence(unittest.TestCase):
+    def test_diverse_coverage_and_exact_table(self):
+        import chat_rank
+        docs = [dict(name='notes', text=('chute frost metal volume. '*100)),
+                dict(name='other', text='chute queues at closing time'),
+                dict(name='control', text='chute behaviour under a controlled load')]
+        direct = chat_rank.rank('chute frost metal volume', docs, None)
+        varied = chat_rank.rank('chute frost metal volume', docs, None, True)
+        names = lambda r: {s['title'].split(' · ')[0] for s in r['sources']}
+        self.assertEqual(names(direct), {'notes'})
+        self.assertEqual(names(varied), {'notes', 'other', 'control'})
+        row = chat_rank.table_check('id,before,after\na,0,2\na,0,4\nb,3,2')
+        self.assertEqual(row['observed']['mean'], '1')
+        self.assertEqual(row['strict_improvement']['counterexamples'], 1)
+        self.assertIsNone(chat_rank.table_check('name,old,new\na,0,2'))
+
+    def test_arithmetic_is_a_bounded_literal_language(self):
+        from arithmetic import check
+        self.assertEqual(check('(41 − 4) × 9 ÷ 2'), {'exact': '333/2'})
+        self.assertEqual(check('0.1 + 0.2'), {'exact': '3/10'})
+        for text in ('x()', '0/0', '2**99', '4//3', '9'*400+'+1', '0.3+inf', '__import__("os")'):
+            self.assertIsNone(check(text))

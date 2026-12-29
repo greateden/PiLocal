@@ -266,3 +266,81 @@ test('a failed primary query and an invalid alternate cannot leak arbitrary URLs
   assert.deepEqual(queries('LOCAL'),[]);
   assert.deepEqual(queries('SEARCH one\nSEARCH two\nSEARCH three'),[]);
 });
+
+async function finalTurn(request) {
+  const response=await request;
+  assert.equal(response.status,200);
+  return JSON.parse((await response.text()).trim().split('\n').at(-1)).done;
+}
+
+test('Ultra uses bounded exact arithmetic and never lets a critic rewrite a complete answer',async t=>{
+  const seen=[];
+  const {post}=await fixture(t,{complete:async (body,id,signal,emit)=>{
+    seen.push(body);
+    emit(seen.length===1?'(419-3)*37':'No causal conclusion.');
+    return {finish:'stop',usage:{completion_tokens:12}};
+  }});
+  const ask=question=>finalTurn(post({revision:0,question,strategy:'ultra',search:'off'}));
+  const exact=await ask('0.1 + 0.2');
+  assert.equal(exact.answer,'3/10');
+  assert.equal(exact.calls,0);
+  const result=await ask('419 boxes with 37 seeds each. Discard 3 boxes. Answer with the integer only.');
+  assert.equal(result.answer,'15392');
+  assert.equal(result.arithmetic.expression,'(419-3)*37');
+  const rates=await ask('Audit the cause. A 7 of 8, B 3/5.');
+  assert.equal(rates.calls,1);
+  assert.equal(rates.arithmetic.ratios[1].percent,'60');
+  assert.equal(rates.arithmetic.ratios[0].percent,'175/2');
+  assert.equal(seen[1].messages.at(-1).content,'Audit the cause. A 7 of 8, B 3/5.');
+  assert.equal(rates.answer,'No causal conclusion.');
+  assert.equal((await ask('1/0')).calls,1);
+  assert.equal((await ask('9**99')).calls,1);
+  assert.equal((await ask('Hello')).calls,1);
+});
+
+test('Max only uses parallel sketches when admitted and drops redundant or incomplete notes',async t=>{
+  let admit=false,duplicate=true;
+  const {post}=await fixture(t,{allowPair:async()=>admit,complete:async (b,id,sig,emit)=>{
+    if (b.branch) {
+      assert.equal(b.max_tokens,112);
+      emit(duplicate || b.messages.at(-1).content.startsWith('Find')?'Cold steel contracts':'Uneven traffic causes queues');
+    } else emit(b.messages.length===3?'combined':'direct');
+    return {finish:'stop'};
+  }});
+  const ask=()=>finalTurn(post({revision:0,question:'Explore alternative mechanisms',strategy:'max',search:'off'}));
+  assert.equal((await ask()).calls,1);
+  admit=true;
+  assert.equal((await ask()).answer,'direct');
+  duplicate=false;
+  assert.equal((await ask()).answer,'combined');
+});
+
+test('Persistent retries offline after a length stop, omits the failed answer and retains the chosen effort',async t=>{
+  let searches=0, calls=0;
+  const {post}=await fixture(t,{
+    lookup:async()=>{searches++;return {sources:[{title:'Saved',passage:'Original evidence'}]};},
+    complete:async (b,id,sig,emit)=>{
+      if (++calls===1) {emit('Bad partial');return {finish:'length'};}
+      assert.equal(b.reasoning_effort,'low');
+      assert.match(JSON.stringify(b.messages),/Original evidence/);
+      assert.doesNotMatch(JSON.stringify(b.messages),/Bad partial/);
+      emit('Done [1]');return {finish:'stop'};
+    }});
+  const r=await post({revision:0,question:'Preserve this goal',strategy:'persistent',effort:'low',query:'test'});
+  const frames=(await r.text()).trim().split('\n').map(JSON.parse);
+  const req={id:frames[0].id,revision:frames.at(-1).revision,resume:true};
+  assert.equal((await post({...req,search:'auto'})).status,400);
+  const done=await finalTurn(post(req));
+  assert.equal(done.answer,'Done [1]');
+  assert.ok(done.steps.includes('Condense'));
+  assert.equal(searches,1);
+});
+
+test('Persistent keeps an objective even when its first reply cannot fit',()=>{
+  const turns=[{question:'Keep the signed originals.',answer:'Long report '.repeat(200),finish:'stop'},
+    {question:'Correction. Use green.',answer:'OK',finish:'stop'}];
+  const c=context(turns,'Next?',[],1100,'','',true);
+  assert.match(JSON.stringify(c.messages),/signed originals/);
+  assert.match(JSON.stringify(c.messages),/green/);
+  assert.doesNotMatch(JSON.stringify(c.messages),/Long report/);
+});

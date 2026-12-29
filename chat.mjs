@@ -1,4 +1,5 @@
 // No Pi session, project tools or implicit filesystem access.
+import { strategies, explore, sketches, arithmetic, literal, integerTask, answer } from './strategies.mjs';
 import { localEvidence, retrieve } from './chat-search.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { statSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
@@ -22,6 +23,8 @@ export function effort(text, manual='auto', web=false, turns=[]) {
   if (prior && ['medium','high','xhigh'].includes(prior.level) &&
       /\b(?:again|instead|same|check|assume|suppose|what if|what about|weiter|nochmal|et si|encore)\b|再算|改成|換成|换成|反過來|反过来|再試|再试/iu.test(text))
     return prior.level==='xhigh' ? 'high' : prior.level;
+  if (/(?:=>|\.finally\(|\b(?:async|await|Promise)\b|\w+\([^)]*\)\s*\{|[<>!]=)/u.test(text) ||
+      (text.match(/\d+/g)?.length>=4 && text.length>=48)) return 'medium';
   if (web || text.length > 300 || /why|explain|compare|implement|function|python|\d\s*[-+*×÷/]\s*\d|解釋|解释|為什麼|为什么|比較|比较|warum|erkläre|pourquoi|\x60{3}/iu.test(text)) return 'medium';
   if (/\d\s*%|probability|guarantee|at least|how many|機率|概率|至少|mindestens|wie viele|combien/iu.test(text)) return 'medium';
   if (/\b(?:unless|except|excluding|odds|expected value|solve|what if|recheck|wieso|ausser|außer|ausschliesslich|sauf|pourvu que|probabilité|tranne|perché|quanti|demuestra|cuántos)\b|如果|假如|不含|不包括|排除|至多|幾種|几种|總共|总共|驗算|验算|どうして|なぜ|確率/iu.test(text)) return 'medium';
@@ -52,7 +55,7 @@ const correction = /\b(?:correction|corrected|replace|supersedes|instead|withdra
 
 // When the full history fits, preserve the exact prefix for inference cache reuse.
 // Otherwise prefer distinguishing terms over boilerplate repeated in many turns.
-function selectHistory(complete,question,left) {
+function selectHistory(complete,question,left,persistent) {
   const ranked = complete.map((t,i)=>({t,i,bytes:size(t.question)+size(t.answer)+140}));
   if (ranked.reduce((n,x)=>n+x.bytes,0)<=left) return ranked;
   const want = terms(question);
@@ -65,12 +68,25 @@ function selectHistory(complete,question,left) {
     const {i,t,matches}=item;
     const signal=matches.reduce((sum,x)=>sum+Math.log(complete.length/freq.get(x)),0);
     const relevant=matches.some(x=>freq.get(x)<=Math.max(2,complete.length/4));
-    const revised=correction.test(t.question) && (relevant || ranked[i-1]?.relevant);
+    const revised=correction.test(t.question) && (persistent || relevant || ranked[i-1]?.relevant);
     item.relevant=relevant;
-    item.rank=t.pinned ? 10000 : i>=complete.length-3 ? 5000 : i===0 ? 4000 :
+    item.rank=t.pinned ? 10000 : persistent && i===0 ? 8000 : persistent && revised ? 6000 : i>=complete.length-3 ? 5000 : i===0 ? 4000 :
       revised ? 3000 : relevant ? 1000+Math.min(999,signal) : 0;
   }
   const focused=ranked.some(x=>x.relevant);
+  if (persistent) {
+    // A long assistant report must not evict the user's objective or corrections.
+    // Keep whole user instructions and explicitly mark any omitted replies.
+    const essential=ranked.filter(x=>x.rank>=5000 && !x.t.pinned);
+    const pinned=ranked.filter(x=>x.t.pinned).reduce((n,x)=>n+x.bytes,0);
+    if (pinned+essential.reduce((n,x)=>n+x.bytes,0)>left) {
+      for (const x of essential) {
+        if (size(x.t.answer)<512) continue;
+        x.t={...x.t,answer:'[Reply omitted to preserve instructions.]'};
+        x.bytes=size(x.t.question)+size(x.t.answer)+140;
+      }
+    }
+  }
   ranked.sort((a,b)=>b.rank-a.rank || b.i-a.i);
   const kept=[];
   for (const item of ranked) {
@@ -81,7 +97,7 @@ function selectHistory(complete,question,left) {
   return kept.sort((a,b)=>a.i-b.i);
 }
 // Byte budget leaves ample space for tokenisation, headers and output. Keep whole exchanges.
-export function context(turns, question, sources, budget=96000, coverageWarning='', notice='') {
+export function context(turns, question, sources, budget=96000, coverageWarning='', notice='', persistent=false, audit) {
   const rules = 'Follow the requested language and format. Otherwise answer in the user’s language. ' +
     'Apply the latest user corrections. Check calculations. State uncertainty. No tools or project files. ' +
     'Only cite sources supplied with this question. Never invent links.' +
@@ -93,11 +109,12 @@ export function context(turns, question, sources, budget=96000, coverageWarning=
       'For a semester start question distinguish the first day of lectures (include calendar week) from the administrative start. Unless asked for a short format, give a concise two-column Markdown table with semester start, first lectures, break, last lectures and semester end when supported. Omit unrelated holidays. Cite the calendar.\n' : '') +
     (coverageWarning ? coverageWarning + ' Do not infer anything about missing pages.\n' : '') +
     JSON.stringify(sources.map(({title,passage,url,retrieved,indexed},i)=>({id:i+1,title,url,retrieved,indexed,passage}))) + '\nQuestion\n' : '';
-  const current = evidence + question;
+  const receipt=audit ? 'Independent arithmetic on the complete uploaded table, all rows, no filter. Use only where applicable. This does not validate assumptions. '+JSON.stringify(audit)+'\n' : '';
+  const current = receipt + evidence + question;
   const left = budget - size(rules) - size(current) - 200;
   if (left < 0) fail(413,'Please shorten this message or the web evidence.');
   const complete = turns.filter(t=>t.finish==='stop');
-  const kept = selectHistory(complete,question,left);
+  const kept = selectHistory(complete,question,left,persistent);
   const omitted = complete.length-kept.length;
   const messages = [{role:'system',content:rules+(omitted?' Some older turns are omitted. Ask if necessary.':'')}];
   for (const {t} of kept) messages.push({role:'user',content:t.question},
@@ -118,7 +135,7 @@ export function webEvidence(query, question, signal) {
   });
 }
 
-export async function localCompletion(body,id,signal,emit) {
+export async function localCompletion(body,id,signal,emit,firstOutput=()=>{}) {
   const response = await fetch('http://127.0.0.1:30143/v1/chat/completions',{
     method:'POST', headers:{'content-type':'application/json','x-session-affinity':id,'x-pi-chat':'1'},
     body:JSON.stringify(body),signal,redirect:'error'
@@ -135,13 +152,23 @@ export async function localCompletion(body,id,signal,emit) {
       const delta=JSON.parse(line.slice(5)).choices?.[0]?.delta;
       if (typeof delta?.content==='string') emit(delta.content);
     }
-  },()=>{});
+  },firstOutput);
   return {finish,usage};
+}
+
+async function canPair(signal) {
+  try {
+    const response=await fetch('http://127.0.0.1:30143/status',{redirect:'error',
+      signal:AbortSignal.any([signal,AbortSignal.timeout(500)])});
+    const {roles,power,active,queued,phase}=await response.json();
+    return roles.flash.cap>=2 && phase==='flash ready' && !active && !queued.flash && !queued.qwen &&
+      power.pairing===true && !power.pressure && !power.wait && !power.error;
+  } catch { return false; }
 }
 
 const assets = new Map([['/chat',['chat.html','text/html']],['/chat.js',['chat.js','text/javascript']],
   ['/chat.css',['chat.css','text/css']]]);
-export function createChat({dir=join(root,'state','chat'),complete=localCompletion,lookup=webEvidence,cpu=false}={}) {
+export function createChat({dir=join(root,'state','chat'),complete=localCompletion,lookup=webEvidence,cpu=false,allowPair=canPair}={}) {
   const active = new Set();
   const path = id => join(dir,id+'.json');
   function read(id) {
@@ -213,10 +240,18 @@ export function createChat({dir=join(root,'state','chat'),complete=localCompleti
         json(200,doc);
         return true;
       }
-      const question=input.question?.trim();
+      // An explicit restart reuses only saved evidence, never an old search
+      // permission or a partial answer. Keep the failed attempt for inspection.
+      const retry=input.resume===true ? doc.turns.at(-1) : null;
+      if (input.resume===true && (retry?.strategy!=='persistent' || retry.finish==='stop' ||
+          input.question || input.query || input.documents || input.reuse!=null || input.search && input.search!=='off'))
+        fail(400,'Resume only the last unfinished Persistent turn, offline.');
+      const strategy=retry?'persistent':input.strategy ?? 'standard';
+      if (!strategies.includes(strategy)) fail(400,'Unknown strategy.');
+      const question=retry?.question ?? input.question?.trim();
       const query=input.query?.trim() || '';
       if (!question || query.length>6144) fail(400,'Check the message and search length.');
-      const previous = Number.isInteger(input.reuse) ? doc.turns[input.reuse] : null;
+      const previous = retry || (Number.isInteger(input.reuse) ? doc.turns[input.reuse] : null);
       if (input.reuse != null && (query || !previous?.sources?.length || previous.finish !== 'stop'))
         fail(400,'Choose either a new search or saved sources from a completed turn.');
       const mode=input.search ?? (query?'force':previous || input.documents!=null?'off':'auto');
@@ -235,22 +270,52 @@ export function createChat({dir=join(root,'state','chat'),complete=localCompleti
         res.write(JSON.stringify(obj)+'\n');
       };
       const progress=input.progress===true ? status=>stream({status}) : undefined;
+      const steps=[];
+      let calls=0, tokens=0, metered=true, firstTokenMs;
+      async function measured(body,id,signal,emit) {
+        signal.throwIfAborted();
+        calls++;
+        const result=await complete(body,id,signal,emit,()=>{firstTokenMs ??= Math.round(performance.now()-started);});
+        signal.throwIfAborted();
+        if (Number.isInteger(result.usage?.completion_tokens)) tokens+=result.usage.completion_tokens;
+        else metered=false;
+        return result;
+      }
+      const diverse=!cpu && strategy==='max' && input.effort!=='none';
+      const ultra=!cpu && strategy==='ultra' && input.effort!=='none';
       const result=previous ? {sources:structuredClone(previous.sources),provider:'Saved excerpts',reuse:input.reuse,
-          coverageWarning:previous.coverageWarning} :
-        input.documents!=null ? await localEvidence(input.documents,question,signal,cpu) :
-        await retrieve({question,query,mode,complete,lookup,id:doc.id,signal,progress,last:doc.turns.at(-1)});
+          coverageWarning:previous.coverageWarning,notice:previous.notice,audit:previous.audit} :
+        input.documents!=null ? await localEvidence(input.documents,question,signal,cpu,ultra,diverse) :
+        await retrieve({question,query,mode,complete:measured,diverse,lookup,id:doc.id,signal,progress,last:doc.turns.at(-1)});
       const web=result.sources.length>0;
       const auto=input.effort===undefined || input.effort==='auto';
       const directCalendar=result.provider==='UZH calendar' && effort(question,'auto',false,doc.turns)==='none';
-      const level=auto && (cpu || directCalendar) ? 'none' : effort(question,input.effort,web,doc.turns);
+      let level=auto && (cpu || directCalendar) ? 'none' : effort(question,input.effort,web,doc.turns);
+      if (result.audit) steps.push(result.audit.observed?'CPU reconstruction':'Check unresolved');
+      const calculate=ultra && !web && !result.notice && integerTask(question);
+      // Let CPU checks run alongside generation. Only an entire expression
+      // can replace a model call. A ratio is a cross-check, never a premise.
+      const check=ultra && !web && !result.audit && !calculate && !doc.turns.length
+        ? arithmetic(question,signal) : undefined;
+      const calculation=check && literal(question) ? await check : undefined;
+      if (calculation?.exact || (calculate && auto && level!=='high')) level='none';
+      if (calculation?.exact) steps.push('Exact calculation');
+      if (retry) {
+        level=input.effort ? level : retry.level;
+        steps.push('Resume offline');
+      }
       const retrievalMs=Math.round(performance.now()-started);
       if (cpu) for (const [i,s] of result.sources.entries()) {
         const limit = result.sources.length===1 ? 1550 : i===0 ? 1100 : 400;
         s.passage=Array.from(s.passage).slice(0,limit).join('');
         s.sha256=createHash('sha256').update(s.passage).digest('hex');
       }
-      const {messages,omitted}=context(doc.turns,question,result.sources,cpu?7800:96000,result.coverageWarning,result.notice);
-      const turn={question,query,search:mode,retrievalMs,...result,omitted,level,model:cpu?'Qwen3.5-4B CPU':'Flash-Next',finish:'interrupted',answer:''};
+      const {messages,omitted}=context(doc.turns,question,result.sources,cpu?7800:96000,result.coverageWarning,result.notice,strategy==='persistent',result.audit);
+      if (retry?.finish==='length') {
+        steps.push('Condense');
+        messages[0].content+=' An earlier attempt ran out of space. Give the essential result first and compress the explanation.';
+      }
+      const turn={strategy,steps,arithmetic:calculation,question,query,search:mode,retrievalMs,...result,omitted,level,model:cpu?'Qwen3.5-4B CPU':'Flash-Next',finish:'interrupted',answer:''};
       doc.turns.push(turn);
       signal.throwIfAborted();
       save(doc);
@@ -258,22 +323,35 @@ export function createChat({dir=join(root,'state','chat'),complete=localCompleti
       try {
         const settings={model:'flash',stream:true,messages,auto,reasoning_effort:level,precise:preciseAnswer(question,web),
           max_tokens:cpu ? ({none:512,low:768,medium:1024,high:2048,xhigh:3072})[level] : levels[level]};
-        const {finish,usage}=await complete(settings,doc.id,signal,delta=>{
+        const run=(body,emit)=>measured(body,doc.id,signal,emit);
+        if (diverse && explore(question) && !web && size(JSON.stringify(messages))<15000 && await allowPair(signal)) {
+          progress?.('Exploring alternatives…');
+          const branched=await sketches(settings,run);
+          signal.throwIfAborted();
+          steps.push(branched?'Two sketches':'Sketches discarded');
+          if (branched) settings.messages=branched;
+        }
+        steps.push('answer');
+        const {finish}=await answer(settings,run,delta=>{
           signal.throwIfAborted();
           if (!delta) return;
           turn.firstMs ??= Math.round(performance.now()-started);
           turn.answer+=delta;
           stream({delta});
-        });
+        },turn,signal,calculate);
+        if (check && !calculation) {
+          turn.arithmetic=await check;
+          if (turn.arithmetic?.ratios) steps.push('Literal ratios');
+        }
         signal.throwIfAborted();
         if (!turn.answer.trim()) throw Error('No visible answer. Try a different reasoning effort.');
         if (finish!=='stop' && finish!=='length') throw Error('Unexpected model response. Please retry.');
         turn.finish=finish;
-        turn.tokens=usage?.completion_tokens;
         turn.citationWarning=[turn.coverageWarning,citationCheck(turn.answer,turn.sources)].filter(Boolean).join(' ') || undefined;
       } catch (error) {
         turn.error=signal.aborted?'Generation stopped.':error.message;
       }
+      Object.assign(turn,{calls,firstTokenMs,tokens:metered && !turn.error ? tokens : undefined});
       turn.elapsedMs=Math.round(performance.now()-started);
       save(doc);
       if (!res.destroyed) {
@@ -296,10 +374,10 @@ if (process.argv[1] === import.meta.filename) {
   const { parseArgs } = await import('node:util');
   try {
     const {values,positionals} = parseArgs({allowPositionals:true,options:{
-      id:{type:'string'},search:{type:'string'},file:{type:'string',multiple:true},web:{type:'string'},reuse:{type:'string'},effort:{type:'string'},help:{type:'boolean'}
+      strategy:{type:'string'},resume:{type:'boolean'},id:{type:'string'},search:{type:'string'},file:{type:'string',multiple:true},web:{type:'string'},reuse:{type:'string'},effort:{type:'string'},help:{type:'boolean'}
     }});
-    if (values.help || !positionals.length && process.stdin.isTTY) {
-      console.log('Use ./service chat [--id UUID] [--effort auto|none|low|medium|high|xhigh] [--search off|auto|force | --web "public query or URL" | --file path | --reuse answer-number] "message"\nYou can also pipe the message on stdin. Auto web is on by default. Use --search off for private questions. Auto and force can send public keywords to search providers. Files stay local. Use --id and --reuse 1 to reuse sources from the first answer offline. History is saved locally.');
+    if (values.help || !values.resume && !positionals.length && process.stdin.isTTY) {
+      console.log('Use ./service chat [--strategy standard|max|ultra|persistent] [--id UUID] [--effort auto|none|low|medium|high|xhigh] [--search off|auto|force | --web "public query or URL" | --file path | --reuse answer-number] "message"\nYou can also pipe the message on stdin. Auto web is on by default. Use --search off for private questions. Auto and force can send public keywords to search providers. Files stay local. Use --id and --reuse 1 to reuse sources from the first answer offline. History is saved locally. Use --id UUID --resume to retry an unfinished Persistent turn offline.');
     } else {
       const base='http://127.0.0.1:30142';
       const api=base+'/api/chat';
@@ -307,7 +385,7 @@ if (process.argv[1] === import.meta.filename) {
       if (values.reuse!=null && (!values.id || !/^[1-9]\d*$/.test(values.reuse) || !Number.isSafeInteger(Number(values.reuse)) || values.web!=null))
         throw Error('Use --reuse with a positive answer number and --id, without --web.');
       let question=positionals.join(' ');
-      if (!positionals.length) {
+      if (!positionals.length && !values.resume) {
         process.stdin.setEncoding('utf8');
         for await (const chunk of process.stdin) {
           question+=chunk;
@@ -322,7 +400,7 @@ if (process.argv[1] === import.meta.filename) {
       const previous=values.id ? await (await fetch(api+'?id='+values.id,{redirect:'error'})).json() : {revision:0};
       if (previous.error) throw Error(previous.error);
       const response=await fetch(api,{method:'POST',redirect:'error',headers:{'content-type':'application/json'},
-        body:JSON.stringify({id:values.id,revision:previous.revision,question,effort:values.effort,query:values.web,search:values.search,documents,
+        body:JSON.stringify({id:values.id,revision:previous.revision,question,strategy:values.strategy,resume:values.resume,effort:values.effort,query:values.web,search:values.search,documents,
           reuse:values.reuse==null ? undefined : Number(values.reuse)-1})});
       if (!response.ok) throw Error((await response.json()).error);
       let pending='',done;
@@ -338,7 +416,11 @@ if (process.argv[1] === import.meta.filename) {
       }
       process.stdout.write('\n');
       if (!done || done.finish!=='stop') throw Error(done?.error || 'Incomplete answer.');
+      if (done.strategy!=='standard') console.error(done.strategy+' · '+done.steps.join(' → ')+' · '+done.calls+' calls');
       if (done.omitted) console.error(done.omitted+' earlier turns outside context.');
+      if (done.arithmetic) console.error('CPU · '+JSON.stringify(done.arithmetic));
+      if (done.checkWarning) console.error(done.checkWarning);
+      if (done.audit) console.error('Whole table · '+JSON.stringify(done.audit));
       if (done.notice) console.error(done.notice);
       if (done.searches) console.error('Search · '+done.searches.join(' → '));
       if (done.citationWarning) console.error(done.citationWarning);
