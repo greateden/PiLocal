@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local Chat · Pi Web</title>
+<link rel="stylesheet" href="/chat.css">
+<script src="/chat.js" defer></script>
+</head>
+<body>
+<header>
+  <strong><span class="mark">π</span> Pi Local</strong>
+  <nav aria-label="Mode"><span aria-current="page">Chat</span><a id="research" href="/">Research</a></nav>
+  <small id="model">On this Mac</small>
+  <select aria-label="Power profile" data-local-profile hidden disabled><option>Power</option></select>
+</header>
+<main>
+  <aside>
+    <button id="new">＋ New chat</button>
+    <label for="history">Conversations</label>
+    <select id="history" aria-label="Conversations"></select>
+    <div id="threads"></div>
+    <small id="privacy">Saved on this Mac<br>No project tools</small>
+  </aside>
+  <section id="desk">
+    <div id="scroll">
+      <article id="messages" aria-label="Messages"></article>
+      <div id="empty">
+        <span class="mark">π</span>
+        <h1>What’s on your mind?</h1>
+        <p>Auto web finds public sources when needed. Choose Web off for private questions.</p>
+      </div>
+    </div>
+    <form>
+      <small data-profile-note role="status"></small>
+      <p id="status" role="status"></p>
+      <div class="composer">
+        <button id="reuse" type="button" hidden></button>
+        <div id="online" hidden>
+          <label for="query">Public query for this answer (optional)</label>
+          <input id="query" maxlength="6144" autocomplete="off" placeholder="Leave blank for automatic keywords, or enter public keywords or HTTPS pages">
+          <small>A supplied query replaces generated keywords. Up to three public HTTPS URLs.</small>
+        </div>
+        <input hidden type="file" id="files" multiple accept=".txt,.md,.csv,.log,.json,.py,.js,.ts,.tex,text/plain" aria-label="Local text files">
+        <button type="button" id="attached" hidden></button>
+        <small id="disclosure" hidden></small>
+        <textarea id="question" rows="3" autocomplete="off" placeholder="Message Local Chat" aria-label="Message Local Chat" required></textarea>
+        <div class="controls">
+          <button id="attach" type="button" title="Attach up to four UTF-8 files, 64 KB total. Web stays off.">＋ Files</button>
+          <select id="web" aria-label="Web search">
+            <option value="auto" selected>Auto web</option><option value="off">Web off</option><option value="force">Search now</option>
+          </select>
+          <select id="level" aria-label="Reasoning effort">
+            <option value="auto">Auto effort</option><option value="none">Instant</option><option value="low">Low</option>
+            <option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option>
+          </select>
+          <button id="send">Send ↑</button><button id="stop" type="button" hidden>Stop</button>
+        </div>
+      </div>
+      <small id="hint">Enter to send · Shift + Enter for a new line</small>
+    </form>
+  </section>
+</main>
+</body></html>

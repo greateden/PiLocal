@@ -8,10 +8,19 @@ import { once } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { Telemetry } from './telemetry.mjs';
+import { relayStream } from './stream.mjs';
 import { Cooling } from './cooling.mjs';
+import { Power, profiles, dayCooling, thinkingBudget } from './power.mjs';
+
+import { homedir } from 'node:os';
 
 const root = import.meta.dirname;
 const roles = JSON.parse(readFileSync(join(root, 'roles.json')));
+for (const config of Object.values(roles)) {
+  for (const [key, value] of Object.entries(config)) {
+    if (key.endsWith('Path') && value.startsWith('~/')) config[key] = join(homedir(), value.slice(2));
+  }
+}
 const queues = { flash: [], qwen: [] };
 let backend, phase = 'starting', running = false, shuttingDown = false, loop;
 let active = 0;
@@ -70,11 +79,16 @@ function scopedSessionReference(raw, projectRoot) {
     .update(raw.toLowerCase()).digest('hex').slice(0, 32);
 }
 function cacheIdentity(role, config) {
+  // Keep the deployed BF16 namespace warm. Never restore it into a trial
+  // with a different KV or recurrent-state representation.
+  const precision = config.backend === 'splash' &&
+    (config.kvFormat !== 'bf16' || config.stateFormat !== 'fp32' || config.cachedStates !== 'exact')
+    ? [config.kvFormat, config.stateFormat, config.cachedStates] : undefined;
   return createHash('sha256').update(JSON.stringify({
     role, repository: config.repository, revision: config.revision,
     artifactFingerprint: config.artifactFingerprint,
     backend: config.backend, backendVersion: config.backendVersion,
-    context: context(role),
+    context: context(role), precision,
   })).digest('hex').slice(0, 24);
 }
 
@@ -85,13 +99,28 @@ const jsonHeaders = { 'content-type': 'application/json' };
 const context = (role) => roles[role].context ?? roles[role].input + roles[role].output;
 
 const exec = promisify(execFile);
+const makePower = () => new Power(window => log('power_window', window));
+let power = makePower();
+let changingProfile = false;
+const coolingMode = name => name === 'battery' || name === 'night' ? 'default' : 'smart';
 
 const cooling = new Cooling((error) => {
   console.error(error);
   log('cooling_error', { error });
-});
-const updateCooling = () => cooling.update([...jobs.values()].some((job) =>
-  job.admitted || (!job.cancelled && !suspended(job.role))));
+}, { optional: process.env.PI_LOCAL_COOLING_OPTIONAL === '1' });
+function updateCooling() {
+  // Short conversations on the standard profile leave the fans under macOS
+  // control. Keep any ongoing research hold and explicit maximum mode intact.
+  const watchDay = power.mode === 'day' && active > 0;
+  const busy = power.mode === 'day' ? dayCooling(active, power.sample?.temp, cooling.held) :
+    [...jobs.values()].some(job => (!job.chat || power.mode === 'max') &&
+      (job.admitted || (!job.cancelled && !suspended(job.role))));
+  cooling.update(busy);
+  // Keep the watchdog heartbeat through any pending ramp and the full cooldown.
+  if (shuttingDown || coolingTimer || cooling.status.optional) return;
+  if (watchDay || busy || cooling.held || cooling.updating || cooling.status.mode === 'max' || cooling.status.error)
+    coolingTimer = setTimeout(() => { coolingTimer = null; updateCooling(); }, watchDay && !busy ? 350 : 1000);
+}
 
 async function assertHeadroom(role) {
   const { stdout: stats } = await exec('/usr/bin/vm_stat', { encoding: 'utf8', timeout: 3000 });
@@ -128,6 +157,7 @@ async function unload() {
 async function load(role, manual = false) {
   if (!manual && suspended(role)) throw new Error(role + ' is suspended');
   if (backend?.role === role && backend.child.exitCode === null && backend.child.signalCode === null) return;
+  if (power.mode !== 'standard') await power.checkSource();
   await unload();
   setPhase('loading ' + role);
   setState(role, 'loading');
@@ -141,7 +171,7 @@ async function load(role, manual = false) {
   const config = roles[role];
   const base = join(root, 'state', role);
   const cacheBase = join(base, 'cache', cacheIdentity(role, config));
-  const modelCache = join('/Users/liyitian/Models', '.cache', 'pi-local', role);
+  const modelCache = join(homedir(), 'Models', '.cache', 'pi-local', role);
   const sessionBank = join(base, 'session-bank', cacheIdentity(role, config));
   mkdirSync(modelCache, { recursive: true, mode: 0o700 });
   const host = ['--host', '127.0.0.1', '--port', String(config.port)];
@@ -165,7 +195,8 @@ async function load(role, manual = false) {
       '--persistent-cache', '--cache-dir', sessionBank,
       '--max-cache-disk', config.ssdCacheLimit,
       '--cache-history-spacing', config.cacheHistorySpacing,
-      '--reasoning-effort', config.reasoningEffort, ...sampling,
+      // Splash's --reasoning-effort overrides even explicit Pi requests.
+      '--default-reasoning-effort', config.reasoningEffort, ...sampling,
       '--served-model-name', role, '--announce-served-name',
       '--no-webui', '--offline', ...host];
   } else if (config.backend === 'omlx') {
@@ -260,36 +291,47 @@ async function postRecoverable(role, route, body, id, signal) {
   throw lastError;
 }
 
+// Reject invalid budgets before queue admission or an expensive model swap.
+function outputBudget(role, body) {
+  const maxTokens = body.max_tokens ?? body.max_completion_tokens ?? roles[role].output;
+  if (!Number.isInteger(maxTokens) || maxTokens < 1) {
+    throw new HttpError(400, 'max_tokens 必须为正整数');
+  }
+  if (maxTokens > roles[role].output) {
+    throw new HttpError(400, 'max_tokens exceeds the configured ' + role + ' output budget of ' + roles[role].output);
+  }
+  return maxTokens;
+}
+
 function buildPayload(job) {
   const { role, body } = job;
   const config = roles[role];
-  const maxTokens = body.max_tokens ?? body.max_completion_tokens ?? config.output;
   const payload = { model: role, messages: body.messages, stream: body.stream === true,
-    max_tokens: maxTokens, ...config.sampling };
+    max_tokens: job.maxTokens, ...config.sampling };
   if (job.session) payload.session_id = job.session;
   if (config.backend === 'splash' && job.session) payload.user = job.session;
-  if (!Number.isInteger(payload.max_tokens) || payload.max_tokens < 1) {
-    throw new HttpError(400, 'max_tokens 必须为正整数');
-  }
-  if (payload.max_tokens > config.output) {
-    throw new HttpError(400, 'max_tokens exceeds the configured ' + role + ' output budget of ' + config.output);
-  }
   if (role === 'flash') {
     const effort = body.reasoning_effort ?? config.reasoningEffort;
-    if (!['low', 'medium', 'high', 'xhigh'].includes(effort)) {
+    if (!['low', 'medium', 'high', 'xhigh'].includes(effort) && !(job.chat && effort === 'none')) {
       throw new HttpError(400, 'reasoning_effort must be low, medium, high or xhigh');
     }
-    payload.enable_thinking = true;
+    payload.enable_thinking = effort !== 'none';
     payload.reasoning_effort = effort;
+    // Leave room for the visible answer or a tool call even on hard tasks.
+    if (config.backend === 'splash' && payload.enable_thinking && job.maxTokens >= 128) {
+      payload.thinking_token_budget = thinkingBudget(power.mode, job);
+    }
     if (job.session) payload.session_id = job.session;
   } else {
-    payload.chat_template_kwargs = { enable_thinking: config.thinking };
+    // Delegated code/data tasks need the output budget for the answer, not hidden
+    // reasoning. Other Qwen clients retain the configured thinking default.
+    payload.chat_template_kwargs = { enable_thinking: body.enable_thinking === false ? false : config.thinking };
   }
   for (const field of ['tools', 'tool_choice', 'parallel_tool_calls', 'stop']) {
     if (body[field] !== undefined) payload[field] = body[field];
   }
   if (typeof payload.stop === 'string') payload.stop = [payload.stop];
-  if (body.smoke === true) {
+  if (body.smoke === true || (job.chat && body.precise === true)) {
     Object.assign(payload, { temperature: 0, top_p: 1, top_k: 1 });
     if (role === 'flash') payload.seed = 42;
   }
@@ -306,12 +348,24 @@ function reply(res, status, data) {
 
 async function runJob(job) {
   const { role, id, res } = job;
+  const waitsMs = {};
+  if (power.mode !== 'standard') {
+    stage(job, 'waiting for power profile');
+    try { await power.admit(() => shuttingDown || job.cancelled, waitsMs); }
+    catch (error) {
+      log('admission_error', { id, role, waitsMs, error: error.message });
+      job.error = new HttpError(503, error.message); return;
+    }
+    if (job.cancelled) log('admission_cancelled', { id, role, waitsMs });
+    if (shuttingDown) { job.error = new HttpError(503, 'Controller stopping'); return; }
+  }
   if (job.cancelled) return;
+  const started = now();
   active++;
   job.admitted = true;
   updateCooling();
   stage(job, role === 'qwen' ? 'token check' : 'backend wait');
-  log('admitted', { id, role, active, waiting: queues[role].length, pid: backend.child.pid });
+  log('admitted', { id, role, active, waiting: queues[role].length, pid: backend.child.pid, waitsMs });
   try {
     const payload = buildPayload(job);
     if (role === 'qwen') {
@@ -351,43 +405,37 @@ async function runJob(job) {
     if (role === 'flash' && !job.cancelled) {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'x-local-turn-id': id });
     }
-    let pending = '', done = false, finish, usage, backendId, error;
-    const decoder = new TextDecoder();
     const chunks = [];
-    for await (const chunk of response.body) {
-      if (role === 'qwen') { if (!job.cancelled) chunks.push(chunk); }
-      else if (!job.cancelled && !res.write(chunk)) {
-        await once(res, 'drain', { signal: AbortSignal.timeout(15000) }).catch(() => {});
+    const { backendId, finish, usage, terminal } = await relayStream(response.body, async text => {
+      if (job.cancelled) return;
+      if (role === 'qwen') chunks.push(text);
+      else if (!res.write(text)) {
+        await once(res, 'drain', { signal: AbortSignal.any([
+          job.abortController.signal, AbortSignal.timeout(15000)
+        ]) });
       }
-      pending += decoder.decode(chunk, { stream: true });
-      const lines = pending.split('\n');
-      pending = lines.pop();
-      for (const line of lines) {
-        if (!line.startsWith('data:')) continue;
-        const value = line.slice(5).trim();
-        if (value === '[DONE]') { done = true; continue; }
-        if (!value) continue;
-        const event = JSON.parse(value);
-        error ||= event.error;
-        finish = event.choices?.find((choice) => choice.finish_reason)?.finish_reason ?? finish;
-        usage = event.usage ?? usage;
-        const delta = event.choices?.[0]?.delta;
-        if (!job.firstOutput && (delta?.content || delta?.reasoning_content || delta?.tool_calls?.length)) {
-          job.firstOutput = now();
-          stage(job, 'output received');
-        }
-        backendId = event.id ?? backendId;
-      }
-    }
-    if (error || !done || !finish) throw new Error(error?.message || '后端输出流未正常结束');
+    }, () => {
+      job.firstOutput = now();
+      stage(job, 'output received');
+    });
+    chunks.push(terminal);
     log('backend_complete', { id, role, backendId, finish, usage });
     job.usage = usage;
     job.chunks = chunks;
   } catch (error) {
+    // Both Pi and Chat can close a Flash stream deliberately. A local
+    // AbortError is not a transport failure. Keep genuine backend errors
+    // on the normal recovery path, even when a client has disconnected.
+    if (role === 'flash' && job.cancelled && job.abortController.signal.aborted &&
+        error.name === 'AbortError' && resident()?.role === role) {
+      log('client_abort', { id, role, pid: backend.child.pid });
+      return;
+    }
     job.error = error;
     log('job_error', { id, role, error: error.message });
   } finally {
     active--;
+    power.finish((now() - started) * 1000);
     job.admitted = false;
     updateCooling();
     stage(job, 'draining');
@@ -408,7 +456,7 @@ function finishJob(job, phaseError) {
     } else reply(res, error.status || 503, { error: { message: error.message }, turn_id: id });
   } else if (job.chunks) {
     if (!res.headersSent) res.writeHead(200, { 'content-type': 'text/event-stream', 'x-local-turn-id': id });
-    res.end(job.chunks.length ? Buffer.concat(job.chunks) : undefined);
+    res.end(job.chunks.join(''));
   } else {
     reply(res, 200, { ...job.result, local_turn_id: id });
   }
@@ -482,24 +530,32 @@ async function runQueue() {
         try {
           await load('qwen');
           handoff = null;
-          for (let admitted = 0; admitted < 8 && !shuttingDown;) {
-            const batch = [];
-            for (let slot = 0; slot < roles.qwen.cap; slot++) {
+          const inFlight = new Set();
+          let admitted = 0;
+          while (!shuttingDown) {
+            const cap = profiles[power.mode].duty < 1 ? 1 : roles.qwen.cap;
+            while (inFlight.size < cap && admitted < 8) {
               const job = next('qwen');
-              if (job) batch.push(job);
+              if (!job) break;
+              completed.push(job);
+              admitted++;
+              setPhase('qwen running');
+              setState('qwen', 'working');
+              const work = runJob(job).then(() => inFlight.delete(work));
+              inFlight.add(work);
             }
-            if (!batch.length) break;
-            completed.push(...batch);
-            admitted += batch.length;
-            setPhase('qwen running');
-            setState('qwen', 'working');
-            await Promise.all(batch.map(runJob));
-            if (batch.some((job) => job.error && !job.error.status)) {
+            if (!inFlight.size) break;
+            // Admit a second task even when it arrives after the first has
+            // started decoding; do not wait for a whole batch to finish.
+            await Promise.race([...inFlight, sleep(100)]);
+            if (completed.some((job) => job.error && !job.error.status)) {
+              await Promise.all(inFlight);
               // If the transport dropped, process exit is the drain boundary.
               await unload();
               break;
             }
           }
+          await Promise.all(inFlight);
         } catch (error) {
           failure = error;
           completed.push(...queues.qwen.splice(0));
@@ -548,11 +604,13 @@ async function runQueue() {
     }
   } finally {
     running = false;
+    power.idle();
   }
 }
 
 function schedule() {
   if (!running && !shuttingDown) {
+    power.wake();
     running = true;
     loop = runQueue().catch((error) => { lastError = error.message; setPhase('error'); log('controller_error', { error: error.message }); });
   }
@@ -613,11 +671,42 @@ const server = createServer(async (req, res) => {
     return reply(res, 403, { error: { message: '仅接受本机服务请求' } });
   }
   if (method === 'GET' && route === '/status') {
-    return reply(res, 200, { phase, activeModel: backend?.role ?? null, pid: backend?.child.pid ?? null,
+    return reply(res, 200, { phase, controllerPid: process.pid, activeModel: backend?.role ?? null, pid: backend?.child.pid ?? null,
       backendLog: backend?.logfile ?? null, active, queued: Object.fromEntries(
         Object.entries(queues).map(([role, jobs]) => [role, jobs.filter((job) => !job.cancelled).length])),
       cooling: cooling.status,
-      lastError, roles, suspension });
+      lastError, roles, suspension, power: power.status });
+  }
+  if (method === 'POST' && changingProfile) return reply(res, 503, { error: { message: 'Profile change in progress' } });
+  if (method === 'POST' && route?.startsWith('/profile?')) {
+    const mode = new URLSearchParams(route.slice('/profile?'.length)).get('mode');
+    if (!Object.hasOwn(profiles, mode)) return reply(res, 400, { error: 'Unknown power profile' });
+    if (running || shuttingDown || jobs.size || modelOperation || !cooling.status.ready && !cooling.status.optional)
+      return reply(res, 409, { error: 'Select a profile while idle' });
+    changingProfile = true;
+    const next = mode === power.mode ? power : makePower();
+    try {
+      next.select(mode);
+      await next.checkSource();
+      if (!cooling.status.optional && cooling.status.mode !== coolingMode(mode)) await cooling.select(coolingMode(mode));
+      if (next !== power) {
+        power.stop();
+        power = next;
+      }
+      log('power_profile', { mode });
+      if (!backend && !suspended('flash')) schedule();
+      return reply(res, 200, power.status);
+    } catch (error) { return reply(res, 503, { error: error.message }); }
+    finally {
+      if (next !== power) next.stop();
+      changingProfile = false;
+      if (!running) power.idle();
+      updateCooling();
+    }
+  }
+  if (method === 'GET' && route === '/v1/models') {
+    return reply(res, 200, { object: 'list', data: Object.keys(roles).map(id =>
+      ({ id, object: 'model', created: 0, owned_by: 'local' })) });
   }
   if (method === 'GET' && route === '/cooling/status') {
     return reply(res, cooling.status.error ? 503 : 200, cooling.status);
@@ -631,7 +720,7 @@ const server = createServer(async (req, res) => {
     if (shuttingDown || !cooling.status.ready) {
       return reply(res, 503, { error: { message: cooling.status.error ?? 'Cooling is unavailable.' } });
     }
-    try { reply(res, 200, await cooling.select(mode)); }
+    try { reply(res, 200, await cooling.select(mode)); updateCooling(); }
     catch (error) { reply(res, error.status ?? 500, { error: { message: error.message } }); }
     return;
   }
@@ -655,12 +744,15 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (method !== 'POST' || route !== '/v1/chat/completions') return reply(res, 404, {});
+  if (power.child && power.error) return reply(res, 503, { error: { message: power.error } });
   if (shuttingDown) return reply(res, 503, { error: { message: '服务正在停止' } });
-  if (!cooling.status.ready || cooling.status.error) {
+  if ((!cooling.status.ready && !cooling.status.optional) || cooling.status.error) {
     return reply(res, 503, { error: { message: cooling.status.error ?? 'Cooling is initialising.' } });
   }
   try {
     let payload = '';
+    // Keep multibyte research inputs intact across HTTP chunk boundaries.
+    req.setEncoding('utf8');
     for await (const part of req) {
       payload += part;
       if (payload.length > 4_000_000) throw new HttpError(413, '请求超过 4 MB');
@@ -676,11 +768,18 @@ const server = createServer(async (req, res) => {
       throw new HttpError(400, 'x-pi-project must be an absolute project path under 4 KiB');
     }
     const id = randomUUID();
-    const job = { body, res, role, id, cancelled: res.destroyed, abortController: new AbortController(), created: now(),
+    const maxTokens = outputBudget(role, body);
+    const chat = req.headers['x-pi-chat'] === '1';
+    if (chat && (role !== 'flash' || projectRoot !== undefined || body.tools || body.tool_choice))
+      throw new HttpError(400, 'Chat accepts plain Flash messages only');
+    if (chat && suspended(role)) throw new HttpError(409, 'Flash is suspended');
+    if (changingProfile) throw new HttpError(503, 'Profile change in progress');
+    if (res.destroyed) return;
+    const job = { body, res, role, id, maxTokens, chat, cancelled: false, abortController: new AbortController(), created: now(),
       session: scopedSessionReference(req.headers['x-session-affinity'], projectRoot),
       webSession: sessionReference(req.headers['x-session-affinity']) };
     stage(job, 'queued');
-    if (!job.cancelled) jobs.set(id, job);
+    jobs.set(id, job);
     const reference = req.headers['x-pi-turn'];
     res.once('close', () => {
       if (!res.writableEnded) {
@@ -708,9 +807,9 @@ server.requestTimeout = 0;
 let coolingTimer;
 server.listen(30143, '127.0.0.1', async () => {
   try {
-    await cooling.start();
+    power.select(process.env.PI_LOCAL_PROFILE || 'standard');
+    await cooling.start(coolingMode(power.mode));
     if (!shuttingDown) {
-      coolingTimer = setInterval(updateCooling, 1000);
       schedule();
     }
   } catch (error) {
@@ -722,7 +821,8 @@ server.listen(30143, '127.0.0.1', async () => {
 async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
-  clearInterval(coolingTimer);
+  power.stop();
+  clearTimeout(coolingTimer);
   const restoration = cooling.stop().catch(() => { process.exitCode = 1; });
   server.close();
   for (const job of [...queues.flash.splice(0), ...queues.qwen.splice(0)]) {

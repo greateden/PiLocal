@@ -46,3 +46,14 @@ secrets.json
 
 # macOS
 .DS_Store
+
+# Local symlinks, private notes and runtime overlays
+/node_modules
+/overlay/
+/provenance/
+/.vscode/
+/MEETING.txt
+/gpt.md
+/*CHECKPOINT.md
+/VALIDATION.md
+/LOCAL_CHAT.md

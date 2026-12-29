@@ -15,11 +15,13 @@ launch_file() {
 const { writeFileSync } = require('node:fs');
 const [root, label] = process.argv.slice(2);
 const web = label.endsWith('.web');
-const args = web ? ['/opt/homebrew/bin/node', '/opt/homebrew/bin/pi-web', '--hostname', '127.0.0.1',
-  '--port', '30142', '--no-open'] : ['/opt/homebrew/bin/node', root + '/controller.mjs'];
+const args = ['/opt/homebrew/bin/node', root + (web ? '/overnight-web.mjs' : '/controller.mjs')];
 const env = { PATH: process.env.PATH, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1' };
 if (web) Object.assign(env, { PI_CODING_AGENT_DIR: root + '/pi-agent',
-  PI_WEB_SKIP_VERSION_CHECK: '1', PI_OFFLINE: '1' });
+  PI_WEB_SKIP_VERSION_CHECK: '1', PI_OFFLINE: '1',
+  PI_WEB_PORT: '30142', PI_WEB_INTERNAL_PORT: '30146' });
+else if (process.env.PI_LOCAL_COOLING_OPTIONAL === '1') env.PI_LOCAL_COOLING_OPTIONAL = '1';
+if (!web && process.env.PI_LOCAL_PROFILE) env.PI_LOCAL_PROFILE = process.env.PI_LOCAL_PROFILE;
 const safe = (x) => x.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 const s = (x) => '<string>' + safe(x) + '</string>';
 const field = (k, v) => '<key>' + k + '</key>' + v;
@@ -36,28 +38,47 @@ writeFileSync(root + '/state/' + label + '.plist', '<?xml version="1.0" encoding
 NODE
 }
 start_job() {
-  if ! launchctl print "$domain/$1" >/dev/null 2>&1; then
-    launch_file "$1"
+  local expected loaded
+  launch_file "$1"
+  expected="$root/controller.mjs"
+  if [[ "$1" == "$web" ]]; then expected="$root/overnight-web.mjs"; fi
+  if loaded=$(launchctl print "$domain/$1" 2>/dev/null); then
+    # kickstart only reuses launchd's cached definition. Replace stale arguments
+    # as well as stopped jobs so the Pi Web integration cannot be silently skipped.
+    if ! print -r -- "$loaded" | /usr/bin/grep -Fq "$expected" ||
+       ! print -r -- "$loaded" | /usr/bin/grep -q 'state = running'; then
+      stop_job "$1"
+      launchctl bootstrap "$domain" "$root/state/$1.plist"
+    fi
+  else
     launchctl bootstrap "$domain" "$root/state/$1.plist"
-  elif ! launchctl print "$domain/$1" | /usr/bin/grep -q 'state = running'; then
-    launchctl kickstart "$domain/$1"
   fi
 }
 stop_job() {
   if launchctl print "$domain/$1" >/dev/null 2>&1; then
     launchctl bootout "$domain/$1"
+    for i in {1..25}; do
+      if ! launchctl print "$domain/$1" >/dev/null 2>&1; then return 0; fi
+      sleep 1
+    done
+    print -u2 -r -- "Launch agent $1 is still shutting down."
+    return 1
   fi
 }
 prepare_cooling() {
   local probe_exit
+  unset PI_LOCAL_COOLING_OPTIONAL
   if "$node" "$root/cooling.mjs" probe; then return 0; else probe_exit=$?; fi
   if [[ "$probe_exit" != 2 ]]; then return "$probe_exit"; fi
+  print -u2 -r -- 'ThermalForge is unavailable; continuing with macOS fan automation and without Smart Max (no sudo required).'
+  export PI_LOCAL_COOLING_OPTIONAL=1
+}
+install_cooling() {
   local installer="$root/bin/thermalforge"
   if [[ ! -x "$installer" ]]; then
     print -u2 -r -- "ThermalForge installer is missing at $installer. See PRODUCTION_RELIABILITY.md."
     return 1
   fi
-  print -u2 -r -- 'ThermalForge needs its privileged fan helper. Authorise the helper installation to continue.'
   /usr/bin/sudo -k -p 'ThermalForge helper administrator password (%u): ' -- "$installer" install || return $?
   "$node" "$root/cooling.mjs" probe
 }
@@ -67,8 +88,17 @@ case "${1:-}" in
       print -u2 -r -- 'Start PiLocal as your normal user. Only the ThermalForge helper runs as root.'
       exit 1
     fi
-    prepare_cooling
+    case "${2:-pi}" in
+      pi) default_profile=standard ;;
+      research) default_profile=night ;;
+      chat) default_profile=battery ;;
+      *) print -u2 -r -- 'Use service start [pi|research|chat] [standard|max|day|night|battery].'; exit 2 ;;
+    esac
+    export PI_LOCAL_PROFILE=${3:-$default_profile}
+    case "$PI_LOCAL_PROFILE" in standard|max|day|night|battery) ;; *) exit 2 ;; esac
+    mkdir -p state/qwen/models logs
     "$node" "$root/prepare-pi.mjs"
+    prepare_cooling
     start_job "$controller"
     start_job "$web"
     for i in {1..120}; do
@@ -81,11 +111,16 @@ case "${1:-}" in
             console.error("PiLocal is running its previous controller. Stop it before starting this version.");
             process.exit(2);
           }
-          process.exit(cooling.ready && (phase === "flash ready" || phase === "suspended" ||
+          process.exit((cooling.ready || cooling.optional) && (phase === "flash ready" || phase === "suspended" ||
             phase === "qwen ready" && suspension?.roles.includes("flash")) ? 0 : 1);
         ' "$snapshot"; then
           if curl -fsS "$url/" >/dev/null 2>&1; then
-            print -r -- "$url"
+            # A running launch agent keeps its environment. Honour named modes on reuse.
+            if [[ -n "${3:-}" || "${2:-}" == chat || "${2:-}" == research ]] && ! "$node" -e 'process.exit(JSON.parse(process.argv[1]).power?.mode === process.argv[2] ? 0 : 1)' "$snapshot" "$PI_LOCAL_PROFILE"; then
+              "$root/service" profile "$PI_LOCAL_PROFILE"
+            fi
+            if [[ "${2:-pi}" == chat ]]; then print -r -- "$url/chat"
+            else print -r -- "$url"; fi
             exit 0
           fi
         elif [[ $? == 2 ]]; then
@@ -96,16 +131,38 @@ case "${1:-}" in
     done
     print -u2 -r -- "服务启动超时。运行 $root/service status 检查日志。"
     exit 1 ;;
+  profile)
+    case "${2:-}" in
+      standard|max|day|night|battery) curl --fail-with-body -sS -X POST "$api/profile?mode=$2"; print ;;
+      '') curl -fsS "$api/status" | "$node" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0)).power)' ;;
+      *) print -u2 -r -- 'Use service profile [standard|max|day|night|battery].'; exit 2 ;;
+    esac ;;
+  chat)
+    shift
+    exec "$node" "$root/chat.mjs" "$@" ;;
+  chat-cpu)
+    if [[ ! -f weights/chat-qwen35-4b/model.safetensors.index.json ]]; then
+      print -u2 -r -- 'Missing local Qwen3.5-4B weights. See README.md.'
+      exit 1
+    fi
+    exec "$node" "$root/chat-cpu.mjs" ;;
+  papers) shift; exec python3 "$root/papers.py" "$@" ;;
   monitor) exec "$node" "$root/monitor.mjs" ;;
+  cooling-install) install_cooling ;;
   status)
     curl -fsS "$api/status" | /usr/bin/python3 -m json.tool --no-ensure-ascii
-    curl -fsS -o /dev/null "$url/" && print -r -- "Pi Web $url" ;;
+    if curl -fsS -o /dev/null "$url/"; then print -r -- "Pi Web $url"; fi
+    exit 0 ;;
   stop)
+    if [[ -n "${2:-}" ]]; then
+      print -u2 -r -- 'Use service stop.'
+      exit 2
+    fi
     check_cooling=0
     if curl -fsS "$api/status" 2>/dev/null | "$node" -e '
       try {
         const { cooling } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-        process.exit(cooling && Object.hasOwn(cooling, "ready") ? 0 : 1);
+        process.exit(cooling && Object.hasOwn(cooling, "ready") && !cooling.optional ? 0 : 1);
       } catch { process.exit(1); }
     '; then check_cooling=1; fi
     stop_job "$web"
@@ -133,5 +190,5 @@ case "${1:-}" in
     "$node" -e 'const [model,prompt,budget]=process.argv.slice(1); console.log(JSON.stringify({model,messages:[{role:"user",content:prompt}],...(Number(budget)?{max_tokens:Number(budget)}:{})}))' "$role" "$prompt" "$budget" |
       curl --fail-with-body -sS -H 'Content-Type: application/json' --data-binary @- "$api/v1/chat/completions"
     print ;;
-  *) print -u2 -r -- "用法 $root/service {start|status|monitor|stop|ask <flash|qwen> <提示词>|load <flash|qwen>}"; exit 2 ;;
+  *) print -u2 -r -- "用法 $root/service {start [pi|chat|research] [profile]|chat [--help]|chat-cpu|profile [standard|max|day|night|battery]|status|monitor|stop|papers|cooling-install|ask <flash|qwen> <提示词>|load <flash|qwen>}"; exit 2 ;;
 esac

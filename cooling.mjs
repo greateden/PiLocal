@@ -54,8 +54,9 @@ export class Cooling {
   pending = Promise.resolve();
   held = false;
 
-  constructor(report) {
+  constructor(report, { optional = false } = {}) {
     this.report = report;
+    this.optional = optional;
   }
 
   serial(operation) {
@@ -97,8 +98,18 @@ export class Cooling {
     throw new Error('ThermalForge ' + verb + ': fan state did not change as requested (' + readings + ')');
   }
 
-  start() {
+  start(mode = 'smart') {
+    if (this.optional) {
+      this.status = { ...this.status, mode: 'system-auto', optional: true, ready: false, error: null };
+      return Promise.resolve();
+    }
     return this.serial(async () => {
+      if (mode === 'default') {
+        await this.sample();
+        if (!isAuto(this.status.fans)) throw Error('Restore automatic cooling before starting this profile.');
+        this.status = { ...this.status, mode, ready: true };
+        return;
+      }
       let rampError;
       try { await this.command('max', isMax); }
       catch (error) { rampError = error; }
@@ -137,9 +148,11 @@ export class Cooling {
   }
 
   update(busy) {
+    if (this.optional) return;
     if (this.busy && !busy) this.idleSince = Date.now();
     this.busy = busy;
     if (!this.status.ready || this.closing || this.updating) return;
+    if (!busy && !this.held && !this.status.error && this.status.mode !== 'max' && isAuto(this.status.fans)) return;
     this.updating = true;
     void this.serial(() => this.reconcile()).catch(() => {}).finally(() => { this.updating = false; });
   }
@@ -153,6 +166,7 @@ export class Cooling {
 
   stop() {
     this.closing = true;
+    if (this.optional) return Promise.resolve();
     return this.serial(() => this.command('auto', isAuto));
   }
 }

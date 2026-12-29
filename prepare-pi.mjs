@@ -20,6 +20,8 @@ for (const name of readdirSync(join(source, 'extensions'))) {
 }
 const extension = join(extensions, 'local-qwen-delegation.ts');
 if (!existsSync(extension)) symlinkSync(join(root, 'delegation.ts'), extension);
+const research = join(extensions, 'local-research.ts');
+if (!existsSync(research)) symlinkSync(join(root, 'research.ts'), research);
 const models = JSON.parse(readFileSync(join(source, 'models.json')));
 for (const [key, value] of Object.entries(models.providers)) {
   if (!Array.isArray(value.models)) continue;
@@ -47,10 +49,14 @@ if (existsSync(localModels)) {
   }
 }
 const settings = JSON.parse(readFileSync(join(source, 'settings.json')));
-Object.assign(settings, { defaultProvider: 'pi-local', defaultModel: 'flash', defaultThinkingLevel: 'xhigh' });
+Object.assign(settings, { defaultProvider: 'pi-local', defaultModel: 'flash', defaultThinkingLevel: 'medium' });
 settings.compaction ??= {};
 settings.compaction.modelOverrides ??= {};
-settings.compaction.modelOverrides['pi-local/flash'] = { reserveTokens: flash.output, keepRecentTokens: 24000 };
+// Compact around 128 Ki tokens on the 256 Ki Flash model. This is Pi's
+// history threshold, independent of the controller's generation budget.
+settings.compaction.modelOverrides['pi-local/flash'] = {
+  reserveTokens: Math.max(flash.output, flash.context - 131072), keepRecentTokens: 24000,
+};
 settings.compaction.modelOverrides['pi-local/qwen'] = { reserveTokens: qwen.output, keepRecentTokens: 24000 };
 writeFileSync(localModels, JSON.stringify(models, null, 2) + '\n', { mode: 0o600 });
 writeFileSync(join(agent, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 });
