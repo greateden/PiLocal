@@ -40,7 +40,7 @@ const checkParameters = Type.Object({
   where: field("Optional table filter column=value.", 160),
   pointer: field("Optional JSON pointer to data, e.g. /rows.", 240),
   metric: Type.Optional(Type.String({
-    enum: ["rows", "units", "min_repeats", "max_repeats", "mean", "minimum", "maximum", "positive", "negative",
+    enum: ["rows", "units", "min_repeats", "max_repeats", "mean", "minimum", "maximum", "drop_one_min", "drop_one_max", "positive", "negative",
       "ties", "sign_p", "accuracy", "balanced", "majority", "classes", "overlap", "splits", "lower", "upper",
       "bound", "width", "states", "min_residual", "max_residual"],
     description: "Use with expected to test one exact claim. Omit both for reconstruction. No metric for source or value.",
@@ -77,11 +77,14 @@ function checkTrail(branch: any[]) {
     if (m?.role !== "toolResult" || m.toolName !== checker || !d || edits.has(e.id) || edits.has(d.sourceId)) continue;
     const q = d.request;
     receipts.push({ id: e.id, source: d.sourceId, path: q.path.slice(-120), kind: q.kind, metric: q.metric,
-      expected: q.expected?.slice(0, 60), observed: d.observed?.[q.metric]?.slice(0, 80), status: d.status });
+      expected: q.expected?.slice(0, 60), observed: d.observed?.[q.metric]?.slice(0, 80), status: d.status,
+      ...(d.strict_improvement?.counterexamples && { nonImprovingIDs: d.strict_improvement.counterexamples }),
+      ...(q.kind === "paired" && d.observed && { mean:d.observed.mean, units:d.observed.units, minimum:d.observed.minimum }) });
   }
   // Keep a challenge visible even after unrelated successful checks.
   const last = receipts.slice(-3);
-  const challenge = receipts.slice(0, -3).findLast(r => r.status === "contradicted");
+  const challenge = receipts.slice(0, -3).findLast(r => r.status === "contradicted") ??
+    receipts.slice(0, -3).findLast(r => r.nonImprovingIDs);
   return challenge ? [challenge, ...last] : last;
 }
 
@@ -443,7 +446,7 @@ const extension: ExtensionFactory = pi => {
   });
   pi.registerTool({
     name: checker, label: "Check evidence", defaultActive: false, executionMode: "sequential", parameters: checkParameters,
-    description: "One call returns ALL metrics. Use a prior read of raw observations. Tables require unit (ID column). CSV/TSV or JSON rows: units (units, rows), paired (mean y-x equally weighting IDs, minimum, positive, negative, sign_p), accuracy (accuracy, balanced, majority), overlap (IDs across splits: overlap). JSON: intersection (lower/upper for margins), envelope (bound or width from states, target, prices, offsets and optional witness masses a,b). source requires expected=exact passage, optional rival. value requires JSON scalar and checks transcription only. Report scope and unresolved assumptions.",
+    description: "One call returns ALL metrics. Use a prior read of raw observations. Tables require unit (ID column). CSV/TSV or JSON rows: units (units, rows), paired (mean y-x equally weighting IDs, minimum, positive, negative, sign_p, drop_one_min/max, counterexamples to universal improvement), accuracy (accuracy, balanced, majority), overlap (x = split column, at least two splits). JSON: intersection (lower/upper for margins), envelope (bound or width from states, target, prices, offsets and optional witness masses a,b). source requires expected=exact passage, optional rival. value requires JSON scalar and checks transcription only. Report scope and unresolved assumptions.",
     async execute(_id, args, signal, _update, ctx) {
       const { branch, verify } = history(ctx);
       if (!local(ctx) || !(verify ?? !!overnightClock(ctx)) || !pi.getActiveTools().includes("read") || signal?.aborted)

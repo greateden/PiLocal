@@ -67,3 +67,22 @@ class CheckTests(unittest.TestCase):
                        dict(a=[1,-1,1]), dict(a=[0,1,0])]:
             self.assertEqual(check(q, json.dumps({**d, **change}))["status"], "contradicted")
         self.assertEqual(check(q, json.dumps(dict(d, target=[1])))["status"], "unresolved")
+
+    def test_overlap_needs_two_distinct_partitions_and_a_separate_id(self):
+        text = "id,split\n17,train\n17,test\n18,test\n"
+        q = dict(kind="overlap", unit="id", x="split", metric="overlap", expected="0")
+        self.assertEqual(check(q, text)["status"], "contradicted")
+        for invalid in [dict(q, x="id"), dict(q, where="split=train")]:
+            self.assertEqual(check(invalid, text)["status"], "unresolved")
+        self.assertEqual(check(q, text.replace("17,test", "19,test"))["status"], "verified")
+
+    def test_positive_mean_can_hide_counterexamples_and_sign_reversal(self):
+        rows = "id,a,b\nA,0,8\nA,0,6\nB,2,1\nC,1,1"
+        q = dict(kind="paired", unit="id", x="a", y="b", metric="mean", expected="2")
+        r = check(q, rows)
+        self.assertEqual(r["status"], "verified")
+        self.assertEqual(r["strict_improvement"]["counterexamples"], 2)
+        self.assertEqual(r["strict_improvement"]["status"], "contradicted")
+        self.assertEqual(r["observed"]["drop_one_min"], "-1/2")
+        self.assertEqual(r["observed"]["drop_one_max"], "7/2")
+        self.assertNotIn("drop_one_min", check(dict(q, where="id=A"), rows)["observed"])

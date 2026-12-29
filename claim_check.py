@@ -95,8 +95,10 @@ def measurements(text, q):
         return result, "Distinct IDs only. Repeats are not independent by default."
     x = q["x"]
     if kind == "overlap":
+        require(x != unit, "Split and identity must be different columns")
         sets = [{field(r, x) for r in g} for g in groups.values()]
         result.update(overlap=sum(len(s) > 1 for s in sets), splits=len(set.union(*sets)))
+        require(result["splits"] >= 2, "Need at least two observed partitions to check leakage")
         return result, "IDs in multiple partitions. Check grouping level and unseen relatives."
     y = q["y"]
     require(x != y and unit not in (x, y), "Use distinct fields, not a self-comparison")
@@ -113,6 +115,12 @@ def measurements(text, q):
     result.update(mean=mean(ds), minimum=min(ds), maximum=max(ds),
                   positive=sum(d > 0 for d in ds), negative=sum(d < 0 for d in ds),
                   ties=ds.count(0))
+    # Linear time, with no resampling. Dropping the largest gain leaves the
+    # smallest mean and vice versa. This is sensitivity, not uncertainty.
+    if len(ds) > 1:
+        total = sum(ds)
+        result.update(drop_one_min=(total-max(ds))/(len(ds)-1),
+                      drop_one_max=(total-min(ds))/(len(ds)-1))
     # Under the explicit independent fair-sign null, conditional on non-ties.
     n = len(ds) - ds.count(0)
     if 0 < n <= 1000:
@@ -226,6 +234,14 @@ def check(q, text):
                 scope = receipt["scope"] + (" No attaining witnesses." if "width" not in result else "")
         else:
             result, scope = measurements(text, q)
+        if kind == "paired":
+            failures = result["negative"] + result["ties"]
+            receipt["strict_improvement"] = {
+                "claim": "Every retained ID has positive mean y-x",
+                "counterexamples": failures,
+                "status": "contradicted" if failures else "verified on these IDs only",
+            }
+            scope += " drop_one is sensitivity to removing one ID, not a confidence interval."
         receipt.update(observed={k: str(v) for k, v in result.items()}, scope=scope)
         if metric == "width" and kind == "envelope" and "width" not in result:
             if expected is not None:
