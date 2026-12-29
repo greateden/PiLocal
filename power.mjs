@@ -1,7 +1,30 @@
 // Admission only. Never write hardware limits, cut an experiment short or suppress Apple cooling.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
+
+// Source and operating mode are independent. Missing readings remain unknown.
+export function energyMode(text) {
+  const value = text.match(/^\s*(?:low)?powermode\s+([012])\s*$/m)?.[1];
+  return ['automatic','low','high'][value] ?? 'unknown';
+}
+
+export function powerSource(text) {
+  const source = text.match(/^Now drawing from '(AC|Battery) Power'/m)?.[1];
+  return source ? source === 'AC' : undefined;
+}
+
+// Pair only short sketches, never long generations or unrelated sessions.
+export function pairable(a, b, cap) {
+  return cap >= 2 && !!a.session && a.session === b?.session &&
+    [a,b].every(j => j.role === 'flash' && j.chat && !j.cancelled && j.body.branch === true &&
+      j.body.reasoning_effort === 'none' && j.maxTokens <= 192 &&
+      Buffer.byteLength(JSON.stringify(j.body.messages)) <= 16000);
+}
 
 export const profiles = {
   standard: { duty: 1 },
@@ -53,19 +76,43 @@ export function gate(mode, sample) {
   return {};
 }
 
-export class Power {
-  constructor(report) { this.report = report; }
+export class Power extends EventEmitter {
+  constructor(report) { super(); this.report = report; }
   mode = 'standard';
   due = 0;
   samples = 0;
   joules = 0;
   seconds = 0;
+
+  // Query on demand, including when macmon is parked. A stale AC reading
+  // must not grant a second lane after unplugging or changing energy mode.
+  async refreshEnergy(force = false) {
+    if (!force && Date.now() - this.energyAt < 2000) return;
+    if (this.reading) return this.reading;
+    const read = (...args) => exec('/usr/bin/pmset', ['-g', ...args], { timeout: 450 })
+      .then(r => r.stdout, () => '');
+    this.reading = Promise.all([read(), read('batt')]).then(([settings, battery]) => {
+      this.energyMode = energyMode(settings);
+      this.plugged = powerSource(battery);
+      this.energyAt = Date.now();
+      this.reading = null;
+    });
+    return this.reading;
+  }
+
   get status() {
     const { duty, rpm, temperature } = profiles[this.mode];
-    return { mode: this.mode, sampling: !!this.child, duty, rpmLimit: rpm, temperatureLimit: temperature, wait: this.wait, error: this.error,
+    const fresh = Date.now() - this.energyAt < 2500;
+    const energyMode = fresh ? this.energyMode : 'unknown';
+    const plugged = this.child ? this.sample?.battery_plugged : fresh ? this.plugged : undefined;
+    const health = this.child ? gate(this.mode, this.sample) : {};
+    const pairing = ['day', 'max'].includes(this.mode) && ['automatic', 'high'].includes(energyMode) &&
+      plugged === true && this.plugged === true && !this.wait && !this.error && !health.wait && !health.error &&
+      (!this.child || Date.now() - this.sampledAt < 6500);
+    return { mode: this.mode, energyMode, plugged, pairing, sampling: !!this.child, duty, rpmLimit: rpm, temperatureLimit: temperature, wait: this.wait, error: this.error,
       sampledAt: this.sampledAt, systemWh: this.samples ? this.joules / 3600 : null,
       measuredSeconds: this.seconds, systemW: this.sample?.sys_power, temperature: this.sample?.temp,
-      rpm: this.sample?.fans?.map(f => f.rpm), plugged: this.sample?.battery_plugged,
+      rpm: this.sample?.fans?.map(f => f.rpm),
       pressure: this.sample?.memory?.pressure_level, cooldown: Math.max(0, this.due - Date.now()) / 1000 };
   }
 
@@ -85,6 +132,7 @@ export class Power {
     this.sample = this.error = this.sampledAt = null;
     const child = this.child = spawn('/opt/homebrew/bin/macmon', ['pipe', '-i', '350', '-s', '0'],
       { stdio: ['ignore', 'pipe', 'ignore'] });
+    void this.refreshEnergy();
     const failed = () => { if (this.child === child) this.error = 'macmon unavailable'; };
     child.on('error', failed);
     child.on('exit', failed);
@@ -113,6 +161,7 @@ export class Power {
     this.sampledAt = now;
     this.sample = sample;
     this.error = gate(this.mode, sample).error ?? null;
+    this.emit('sample');
     if (!this.report) return;
     // Keep aggregates from the existing sampler. Never infer watts across a gap
     // or keep the sampler running to collect statistics.
@@ -142,19 +191,33 @@ export class Power {
   }
 
   finish(elapsedMs) {
-    this.due = Date.now() + elapsedMs * (1 / profiles[this.mode].duty - 1);
+    this.due = Math.max(this.due, Date.now() + elapsedMs * (1 / profiles[this.mode].duty - 1));
+  }
+
+  // Resume as soon as a reading arrives, retaining a bounded cancellation
+  // and stale-sampler check if the stream stops.
+  nextSample() {
+    return new Promise(resolve => {
+      const resume = () => {
+        clearTimeout(timer);
+        this.off('sample', resume);
+        resolve();
+      };
+      const timer = setTimeout(resume, 250);
+      this.once('sample', resume);
+    });
   }
 
   async checkSource() {
     if (this.mode === 'standard') return;
     this.wake();
     const until = Date.now() + 6500;
-    while (!this.sample && !this.error && this.child && Date.now() < until) await sleep(100);
+    while (!this.sample && !this.error && this.child && Date.now() < until) await this.nextSample();
     if (this.error) throw Error(this.error);
     if (!this.sample || Date.now() - this.sampledAt > 6500) throw Error('No recent macmon readings');
   }
 
-  async admit(cancelled, waits = {}) {
+  async admit(cancelled, waits = {}, checkPair = false) {
     const start = Date.now();
     // A deliberate rest after a long generation is not a telemetry failure.
     const deadline = Math.max(this.due, start) + 180000;
@@ -165,10 +228,18 @@ export class Power {
         if (now - (this.sampledAt ?? start) > 6500) throw Error('No recent macmon readings');
         const health = this.sample ? gate(this.mode, this.sample) : { wait: 'sampling' };
         this.wait = health.wait || (now < this.due ? 'duty cycle' : null);
+        if (!this.wait && checkPair) {
+          // Check again after long cooling waits. Re-evaluate telemetry
+          // after the asynchronous probe before releasing either lane.
+          checkPair = false;
+          await this.refreshEnergy(true);
+          continue;
+        }
         if (!this.wait) return;
         if (now > deadline) throw Error('Still waiting for ' + this.wait + '. Check profile status.');
         const reason = this.wait;
-        await sleep(Math.min(250, reason === 'duty cycle' ? this.due - now : 250));
+        if (reason === 'duty cycle') await sleep(Math.min(250, this.due - now));
+        else await this.nextSample();
         waits[reason] = (waits[reason] || 0) + Date.now() - now;
       }
     } finally { this.wait = null; }

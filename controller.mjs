@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { Telemetry } from './telemetry.mjs';
 import { relayStream } from './stream.mjs';
 import { Cooling } from './cooling.mjs';
-import { Power, profiles, dayCooling, thinkingBudget } from './power.mjs';
+import { Power, pairable, profiles, dayCooling, thinkingBudget } from './power.mjs';
 
 import { homedir } from 'node:os';
 
@@ -169,6 +169,13 @@ async function load(role, manual = false) {
   }
   if (shuttingDown) throw new Error('服务正在停止');
   const config = roles[role];
+  // Never mistake a leftover backend for the child we are about to start.
+  const probe = createServer();
+  probe.listen(config.port, '127.0.0.1');
+  try { await once(probe, 'listening'); }
+  catch (error) { errorRole = role; setState(role, 'error'); throw error; }
+  probe.close();
+  if (shuttingDown) throw new Error('服务正在停止');
   const base = join(root, 'state', role);
   const cacheBase = join(base, 'cache', cacheIdentity(role, config));
   const modelCache = join(homedir(), 'Models', '.cache', 'pi-local', role);
@@ -309,7 +316,11 @@ function buildPayload(job) {
   const payload = { model: role, messages: body.messages, stream: body.stream === true,
     max_tokens: job.maxTokens, ...config.sampling };
   if (job.session) payload.session_id = job.session;
-  if (config.backend === 'splash' && job.session) payload.user = job.session;
+  if (config.backend === 'splash' && job.session) {
+    payload.user = job.session;
+    // Splash 1.8 partitions reusable prefixes by salt, not by user/session_id.
+    payload.cache_salt = job.session;
+  }
   if (role === 'flash') {
     const effort = body.reasoning_effort ?? config.reasoningEffort;
     if (!['low', 'medium', 'high', 'xhigh'].includes(effort) && !(job.chat && effort === 'none')) {
@@ -346,27 +357,33 @@ function reply(res, status, data) {
   }
 }
 
-async function runJob(job) {
-  const { role, id, res } = job;
+async function admit(job, checkPair = false) {
+  const { role, id } = job;
   const waitsMs = {};
   if (power.mode !== 'standard') {
     stage(job, 'waiting for power profile');
-    try { await power.admit(() => shuttingDown || job.cancelled, waitsMs); }
+    try { await power.admit(() => shuttingDown || job.cancelled, waitsMs, checkPair); }
     catch (error) {
       log('admission_error', { id, role, waitsMs, error: error.message });
       job.error = new HttpError(503, error.message); return;
     }
     if (job.cancelled) log('admission_cancelled', { id, role, waitsMs });
-    if (shuttingDown) { job.error = new HttpError(503, 'Controller stopping'); return; }
   }
-  if (job.cancelled) return;
+  if (shuttingDown) { job.error = new HttpError(503, 'Controller stopping'); return; }
+  if (!job.cancelled) return waitsMs;
+}
+
+async function runJob(job, waitsMs) {
+  if (!waitsMs || job.cancelled) return;
+  const { role, id, res } = job;
   const started = now();
   active++;
   job.admitted = true;
-  updateCooling();
-  stage(job, role === 'qwen' ? 'token check' : 'backend wait');
-  log('admitted', { id, role, active, waiting: queues[role].length, pid: backend.child.pid, waitsMs });
   try {
+    updateCooling();
+    stage(job, role === 'qwen' ? 'token check' : 'backend wait');
+    log('admitted', { id, role, active, waiting: queues[role].length, pid: backend.child.pid,
+      admissionMs: Math.round((started - job.created) * 1000), waitsMs });
     const payload = buildPayload(job);
     if (role === 'qwen') {
       const countBody = { model: role, messages: payload.messages, tools: payload.tools,
@@ -541,7 +558,7 @@ async function runQueue() {
               admitted++;
               setPhase('qwen running');
               setState('qwen', 'working');
-              const work = runJob(job).then(() => inFlight.delete(work));
+              const work = admit(job).then(waits => runJob(job, waits)).then(() => inFlight.delete(work));
               inFlight.add(work);
             }
             if (!inFlight.size) break;
@@ -581,17 +598,35 @@ async function runQueue() {
       }
       const job = suspended('flash') ? null : next('flash');
       if (job) {
-        try { stage(job, 'waiting for model'); await load('flash'); setPhase('flash running');
-          setState('flash', 'working'); await runJob(job); }
-        catch (error) { job.error = error; lastError = error.message; setPhase('error'); }
-        if (job.error && !job.error.status) {
+        const batch = [job];
+        try {
+          stage(job, 'waiting for model');
+          await load('flash');
+          const sketch = job.body.branch === true && job.chat;
+          if (sketch && !queues.flash.length) await sleep(8);
+          // The queue and power state can change during admission. Skip
+          // optional sketches instead of paying for two serial generations.
+          const sibling = () => pairable(job, queues.flash[0], roles.flash.cap);
+          const waits = sketch && !sibling() ? null : await admit(job, sketch);
+          if (sketch && !job.cancelled && !job.error) {
+            if (waits && power.status.pairing && sibling()) batch.push(queues.flash.shift());
+            else job.error = new HttpError(409, 'No parallel sketch available');
+          }
+          if (waits && !job.error) {
+            setPhase('flash running');
+            setState('flash', 'working');
+            // Both lanes must drain before a failed transport can trigger a reload.
+            await Promise.all(batch.map(item => runJob(item, waits).catch(error => { item.error = error; })));
+          }
+        } catch (error) { job.error = error; lastError = error.message; setPhase('error'); }
+        if (batch.some(j => j.error && !j.error.status)) {
           await unload();
           try { await load('flash'); } catch (error) { lastError = error.message; setPhase('error'); }
         } else if (backend?.role === 'flash') {
           setPhase('flash ready');
           setState('flash', 'ready');
         }
-        finishJob(job);
+        for (const item of batch) finishJob(item);
         continue;
       }
       if (runnable('qwen')) continue;
@@ -633,7 +668,7 @@ function monitorSnapshot(engine) {
     for (const job of jobs.values()) {
       if (job.role !== role) continue;
       const sequence = live?.sequences?.find((row) => row.ref === job.id);
-      const soloPhase = role === 'flash' && job.admitted && live?.phase !== 'idle' ? live?.phase : null;
+      const soloPhase = role === 'flash' && active === 1 && job.admitted && live?.phase !== 'idle' ? live?.phase : null;
       const tokenUsage = job.usage;
       work.push({ id: job.id.slice(0, 8), session: job.session,
         phase: job.cancelled ? 'cancelled/draining' : sequence?.phase ?? soloPhase ?? (job.stage === 'queued' && suspended(role) ? 'waiting for resume' : job.stage),
@@ -671,6 +706,7 @@ const server = createServer(async (req, res) => {
     return reply(res, 403, { error: { message: '仅接受本机服务请求' } });
   }
   if (method === 'GET' && route === '/status') {
+    await power.refreshEnergy();
     return reply(res, 200, { phase, controllerPid: process.pid, activeModel: backend?.role ?? null, pid: backend?.child.pid ?? null,
       backendLog: backend?.logfile ?? null, active, queued: Object.fromEntries(
         Object.entries(queues).map(([role, jobs]) => [role, jobs.filter((job) => !job.cancelled).length])),
@@ -687,7 +723,7 @@ const server = createServer(async (req, res) => {
     const next = mode === power.mode ? power : makePower();
     try {
       next.select(mode);
-      await next.checkSource();
+      await Promise.all([next.checkSource(), next.refreshEnergy()]);
       if (!cooling.status.optional && cooling.status.mode !== coolingMode(mode)) await cooling.select(coolingMode(mode));
       if (next !== power) {
         power.stop();

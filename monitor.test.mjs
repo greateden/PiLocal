@@ -169,7 +169,7 @@ test('switching, missing telemetry, memory pressure and actual errors stay disti
   assert.match(render(s, {}, 80, 24), /● ERROR/);
   frame = render(null, {}, 80, 24);
   assert.match(frame, /CONTROLLER OFFLINE/);
-  assert.match(frame, /Requests +— \/ 1/);
+  assert.match(frame, /Requests +— \/ 2/);
   assert.match(frame, /Context capacity +—/);
   assert.doesNotMatch(frame, /Not resident/);
   s.errorRole = null; r.state = 'ready';

@@ -16,7 +16,7 @@
     "cacheHistorySpacing": "8K",
     "ssdCacheLimit": "24G",
     "port": 30144,
-    "cap": 1,
+    "cap": 2,
     "context": 262144,
     "input": 245760,
     "output": 16384,

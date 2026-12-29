@@ -114,11 +114,12 @@ export class Telemetry {
         }
         backend.splashCompleted = completed;
         const isPrefilling = metricValue(metrics, 'splash_scheduler_prefilling') > 0;
-        const isDecoding = metricValue(metrics, 'splash_scheduler_decoding') > 0;
+        const decoding = metricValue(metrics, 'splash_scheduler_decoding');
+        const isDecoding = decoding > 0;
         const phase = isDecoding ? 'decode' : isPrefilling ? 'prefill' : 'idle';
         const memory = metricValue(metrics, 'splash_memory_current_bytes');
         return {
-          phase, decoding: isDecoding ? 1 : 0,
+          phase, decoding,
           livePrefill: isPrefilling ? rate(prefill) : null,
           liveDecode: isDecoding ? rate(decode) : null,
           livePrefillState: isPrefilling ? 'measured' : 'idle',
