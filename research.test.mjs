@@ -7,12 +7,12 @@ import research from './research.ts';
 import { dayCooling, gate, Power, thinkingBudget } from './power.mjs';
 
 function fixture() {
-  let command, check, tool, before, context, toolCall, compact, active = ['read'];
+  let command, strategy, check, tool, before, context, toolCall, compact, active = ['read'];
   const branch = [];
   const ctx = { cwd: '/sample', model: { provider: 'pi-local', id: 'flash' },
     ui: { notify() {} }, sessionManager: { getBranch: () => branch } };
   research({
-    registerCommand(_, c) { command = c; },
+    registerCommand(name, c) { if (name==="strategy") strategy=c; else command = c; },
     registerTool(t) { if (t.name === 'research_check') check=t; else tool=t; },
     on(event, fn) {
       if (event === 'tool_call') toolCall=fn;
@@ -27,7 +27,7 @@ function fixture() {
   const result = (text, isError = false) => branch.push({ type: 'message', id: 'x' + branch.length,
     message: { role: 'toolResult', toolName: 'bash', content: [{ type: 'text', text }], isError } });
   return { ctx, branch, result, project: messages => context({messages},ctx).messages, call:(name,input)=>toolCall({toolName:name,input},ctx), active: () => active,
-    set: s => command.handler(s, ctx), start: prompt => before({prompt}, ctx),
+    choose: s => strategy.handler(s,ctx), set: s => command.handler(s, ctx), start: prompt => before({prompt}, ctx),
     snapshot: event => compact({reason:'threshold',signal:{}, ...event}, ctx)?.compaction,
     clock: () => context({messages:[]},ctx)?.messages.at(-1),
     compact: () => context({ messages: [{ role: 'compactionSummary', summary: 'abridged' }] }, ctx),
@@ -630,4 +630,63 @@ test('verification needs a complete branch read and does not require a plan', as
   f.set('off');
   f.start();
   assert.deepEqual(f.active(),['read']);
+});
+
+test('strategy follows only the active local branch and respects explicit research off',async()=>{
+  const f=fixture();
+  f.choose('max');
+  f.start('Explore');
+  assert.deepEqual(f.active(),['read','research_rival']);
+  f.choose('ultra');
+  f.start('Verify');
+  assert.deepEqual(f.active(),['read','research_check']);
+  f.set('off');
+  f.start('Verify');
+  assert.deepEqual(f.active(),['read']);
+  f.choose('persistent');
+  const prep={firstKeptEntryId:'k',tokensBefore:1000,fileOps:{read:new Set(),written:new Set(),edited:new Set()}};
+  f.branch.push({id:'goal',message:{role:'user',content:'Keep original objective'}},{id:'k'});
+  assert.match(f.snapshot({preparation:prep}).summary,/Keep original objective/);
+  f.ctx.cwd='/different';
+  assert.equal(f.snapshot({preparation:prep}),undefined);
+  f.ctx.model.provider='elsewhere';
+  f.choose('max');
+  f.start('Explore');
+  assert.deepEqual(f.active(),['read']);
+});
+
+test('Persistent protects the first handover and sees operator controls within a long turn', t => {
+  const { f } = pendingWeb(t);
+  f.choose('persistent');
+  envFor(t,'PI_LOCAL_OVERNIGHT_SESSION','web-1');
+  envFor(t,'PI_LOCAL_OVERNIGHT_UNTIL',Date.now()/1000+100);
+  envFor(t,'PI_LOCAL_OVERNIGHT_RESERVE',30);
+  const input = {command:'check', timeout:500};
+  f.call('bash',input);
+  assert.ok(input.timeout >= 68 && input.timeout <= 70);
+  assert.match(f.clock().content,/Reserve the final 30/);
+  assert.equal(f.clock(),undefined);
+  const path = join(process.env.PI_CODING_AGENT_DIR, '..', 'state/overnight/runs/web-1');
+  for (const name of ['pause','stop']) {
+    writeFileSync(join(path,name+'-requested'),'');
+    assert.match(f.clock().content,new RegExp('Operator requested '+name));
+    assert.equal(f.clock(),undefined);
+  }
+});
+
+test('Persistent carries middle corrections across a second automatic compaction', () => {
+  const f = fixture();
+  f.choose('persistent');
+  const user = (id,content) => ({id,message:{role:'user',content}});
+  f.branch.push(user('a','Initial objective. '+'x'.repeat(21000)),
+    user('b','Withdrawn scope.'), {type:'context_edit',targetId:'b',replacement:{content:'Only offline controls.'}},
+    user('c','y'.repeat(21000)+' Last constraint.'), {id:'keep'});
+  const preparation = {firstKeptEntryId:'keep',tokensBefore:50000,
+    fileOps:{read:new Set(),written:new Set(),edited:new Set()}};
+  const entry = f.snapshot({preparation});
+  assert.match(entry.summary,/Initial objective[\s\S]+Only offline controls[\s\S]+Last constraint/);
+  assert.doesNotMatch(entry.summary,/Withdrawn scope/);
+  assert.ok(entry.summary.length < 22000);
+  f.branch.push({type:'compaction',...entry});
+  assert.equal(f.snapshot({preparation}).summary,entry.summary);
 });

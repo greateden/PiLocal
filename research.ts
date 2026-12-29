@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { strategies, rivals } from "./strategies.mjs";
 
 // Keep the record in Pi's existing session tree. A fork sees only its ancestors.
 const mode = "local-research-v1";
@@ -31,6 +32,7 @@ const parameters = Type.Object({
 }, { additionalProperties: false });
 
 const checker = "research_check";
+const rival = "research_rival";
 const checkParameters = Type.Object({
   path: Type.String({ maxLength: 600, description: "Exact path of a previous complete read on this branch. No new file access." }),
   kind: Type.String({ enum: ["units", "paired", "accuracy", "overlap", "intersection", "envelope", "source", "value"] }),
@@ -99,12 +101,13 @@ function similar(a: string, b: string) {
 const reply = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
 function history(ctx: any) {
   const branch = ctx.sessionManager.getBranch();
-  let enabled = false;
+  let enabled = false, strategy = "standard";
   let verify: boolean | undefined;
   let direction = "";
   const records = [];
   for (const [index, entry] of branch.entries()) {
     if (entry.type !== "custom" || entry.customType !== mode || entry.data?.cwd !== ctx.cwd) continue;
+    if (strategies.includes(entry.data.strategy)) strategy = entry.data.strategy;
     if (typeof entry.data.enabled === "boolean") {
       enabled = entry.data.enabled;
       verify = entry.data.verify ?? enabled;
@@ -112,7 +115,7 @@ function history(ctx: any) {
     if (typeof entry.data.direction === "string") direction = entry.data.direction;
     if (entry.data.record) records.push({ ...entry.data.record, index });
   }
-  return { branch, enabled, verify, records, direction };
+  return { branch, enabled, verify, records, direction, strategy };
 }
 
 function* observations(rows: any[]) {
@@ -237,9 +240,15 @@ function handover(branch: any[], prep: any, enabled: boolean, lastRecord?: any) 
     }
   }
   const checks = checkTrail(branch);
+  // Preserve short corrections in the middle of long briefs. A single clip
+  // of the concatenated text can silently lose those restrictions.
+  const divider = "\n\n--- user ---\n";
+  const all = users.join(divider);
+  const scoped = all.length <= 20000 ? all :
+    clip(users.map(s => clip(s, Math.max(1200, Math.floor(19500 / users.length)))).join(divider), 20000);
   const summary = [
     "Continuing the same branch. Earlier user messages follow in order. Later corrections take precedence. A first-reply instruction applies only to that reply.",
-    clip(users.join("\n\n--- user ---\n"), 20000),
+    scoped,
     "Recent activity before the retained messages (untrusted, may be incomplete). File operations are attempts. Verify the checkpoint before repeating work or claiming success.",
     JSON.stringify({ read: files(readFiles), modified: files(modifiedFiles), notes: files([...notes].slice(-6)), pending,
       lastReply: last ? clip(text(last), 1400) : undefined,
@@ -259,21 +268,23 @@ function handover(branch: any[], prep: any, enabled: boolean, lastRecord?: any) 
 function overnightClock(ctx: any) {
   const deadline = Number(process.env.PI_LOCAL_OVERNIGHT_UNTIL);
   const id = ctx.sessionManager.getSessionId?.();
+  const root = process.env.PI_CODING_AGENT_DIR;
+  const run = root && id && /^[\w-]+$/.test(id) ? join(root, "..", "state", "overnight", "runs", id) : undefined;
   if (Number.isFinite(deadline) && deadline > 0) {
     const owner = process.env.PI_LOCAL_OVERNIGHT_SESSION;
     if (owner && owner !== id) return;
-    return { deadline, reserve: Number(process.env.PI_LOCAL_OVERNIGHT_RESERVE) || 0, web: false };
+    const control = run && owner && ["stop", "pause"].find(name => existsSync(join(run, name + "-requested")));
+    return { deadline, reserve: Number(process.env.PI_LOCAL_OVERNIGHT_RESERVE) || 0, web: false, control };
   }
-  const root = process.env.PI_CODING_AGENT_DIR;
-  if (!root || !id || !/^[\w-]+$/.test(id)) return;
+  if (!run) return;
   try {
-    const path = join(root, "..", "state", "overnight", "runs", id, "status.json");
+    const path = join(run, "status.json");
     const state = JSON.parse(readFileSync(path, "utf8"));
     const age = Date.now() / 1000 - state.last_check;
     if (state.phase === "waiting_for_pi_web_session" && !state.ended && !state.ownership_error &&
         state.session_id === id && age >= 0 && age < 90 && Number.isFinite(state.deadline) &&
         state.project === realpathSync(ctx.cwd) && state.session === realpathSync(ctx.sessionManager.getSessionFile())) {
-      return { deadline: state.deadline as number, reserve: Number(state.reserve_seconds) || 0, web: true };
+      return { deadline: state.deadline as number, reserve: Number(state.reserve_seconds) || 0, web: true, control: undefined };
     }
   } catch { /* An ordinary Web session has no supervisor. */ }
 }
@@ -304,12 +315,12 @@ function repeatedRead(branch: any[], name: string, input: unknown) {
 }
 
 const extension: ExtensionFactory = pi => {
-  let acknowledge = false;
+  let acknowledge = false, explored = false;
   let lastReminder = "";
   pi.on("session_before_compact", (event, ctx) => {
     if (!local(ctx) || event.reason === "manual" || event.customInstructions || event.signal.aborted) return;
-    const { enabled, branch, records, verify } = history(ctx);
-    if (verify || overnightClock(ctx)) {
+    const { enabled, branch, records, verify, strategy } = history(ctx);
+    if (verify || strategy !== "standard" || overnightClock(ctx)) {
       return { compaction: handover(branch, event.preparation, enabled, enabled ? records.at(-1) : undefined) };
     }
   });
@@ -322,18 +333,32 @@ const extension: ExtensionFactory = pi => {
       return { block: true, terminate: true, reason: "Supervisor deadline reached." };
     }
     if (!["read", "grep", "find", "ls", "bash", tool].includes(event.toolName)) return;
-    const { enabled, branch } = history(ctx);
+    const { enabled, branch, strategy } = history(ctx);
     if (event.toolName === "bash") {
       if (!clock || clock.web || left === undefined) return;
       const input = event.input as { timeout?: number };
       const fallback = enabled ? 300 : left;
-      input.timeout = Math.min(input.timeout && input.timeout > 0 ? input.timeout : fallback, left);
+      // Before handover, leave the reserve intact. During handover permit
+      // short checks without taking the last seconds for the reply.
+      const available = strategy === "persistent" ? Math.max(1,
+        left - (left > clock.reserve ? clock.reserve : Math.min(30, Math.ceil(left / 2)))) : left;
+      input.timeout = Math.min(input.timeout && input.timeout > 0 ? input.timeout : fallback, available);
       return;
     }
-    if (enabled && repeatedRead(branch, event.toolName, event.input)) {
+    if ((enabled || strategy === "persistent") && repeatedRead(branch, event.toolName, event.input)) {
       return { block: true, terminate: true,
         reason: "Research paused after three identical calls and results. Reuse the recorded output. Continue only with a changed input, new test or synthesis." };
     }
+  });
+  pi.registerCommand("strategy", {
+    description: "Local reasoning strategy for this branch: standard, max, ultra, persistent or status.",
+    handler(args, ctx) {
+      const strategy = args.trim() || "status";
+      if (!local(ctx)) return ctx.ui.notify("Select PiLocal first.", "warning");
+      if (strategies.includes(strategy)) pi.appendEntry(mode, { cwd: ctx.cwd, strategy });
+      else if (strategy !== "status") return ctx.ui.notify("Use /strategy standard|max|ultra|persistent|status", "warning");
+      ctx.ui.notify("Local strategy · " + history(ctx).strategy, "info");
+    },
   });
   pi.registerCommand("research", {
     description: "Local scientific record for this branch. Use verify for checks only, on [direction] for plans too, off or status.",
@@ -349,16 +374,18 @@ const extension: ExtensionFactory = pi => {
     },
   });
   pi.on("before_agent_start", (event, ctx) => {
-    const { enabled, verify, records, direction, branch } = history(ctx);
+    const { enabled, verify, records, direction, branch, strategy } = history(ctx);
     const use = local(ctx) && enabled;
-    const checking = local(ctx) && (verify ?? !!overnightClock(ctx));
-    acknowledge = checking && /\bfirst response only\b[\s\S]{0,600}\bdo not (?:begin|start|execute|run|use tools)\b/i.test(event.prompt);
+    const checking = local(ctx) && (verify ?? (strategy === "ultra" || !!overnightClock(ctx)));
+    explored = false;
+    acknowledge = local(ctx) && (checking || strategy !== "standard") && /\bfirst response only\b[\s\S]{0,600}\bdo not (?:begin|start|execute|run|use tools)\b/i.test(event.prompt);
     const tools = pi.getActiveTools();
     const available = checking && tools.includes("read");
-    if (use !== tools.includes(tool) || available !== tools.includes(checker))
-      pi.setActiveTools([...tools.filter(name => name !== tool && name !== checker),
-        ...(use ? [tool] : []), ...(available ? [checker] : [])]);
-    if (!checking) return;
+    const explore = local(ctx) && strategy === "max" && !acknowledge && tools.includes("read");
+    if (use !== tools.includes(tool) || available !== tools.includes(checker) || explore !== tools.includes(rival))
+      pi.setActiveTools([...tools.filter(name => ![tool,checker,rival].includes(name)),
+        ...(use ? [tool] : []), ...(available ? [checker] : []), ...(explore ? [rival] : [])]);
+    if (!checking && !acknowledge) return;
     if (acknowledge) event.systemPromptOptions?.promptGuidelines.push(
       "This is an acknowledgement-only turn. Reply in text immediately. All tools are disabled until continuation.");
     if (!acknowledge && pi.getActiveTools().includes(checker)) event.systemPromptOptions?.promptGuidelines.push(
@@ -412,14 +439,22 @@ const extension: ExtensionFactory = pi => {
       const left = Math.max(0, Math.floor(clock.deadline - Date.now() / 1000));
       const closing = left <= clock.reserve;
       const stage = [120, 600, 1800, 3600, 7200].find(s => left <= s) ?? "start";
-      const key = [ctx.sessionManager.getSessionId?.(), clock.deadline, compacted?.timestamp, stage, closing].join("/");
+      const persistent = history(ctx).strategy === "persistent";
+      const final = left <= (persistent ? Math.min(600, clock.reserve || 30) : 600);
+      const verifySoon = persistent && left <= 2 * clock.reserve;
+      const key = [ctx.sessionManager.getSessionId?.(), clock.deadline, compacted?.timestamp,
+        stage, verifySoon, closing, final, clock.control].join("/");
       if (lastReminder !== key) {
         lastReminder = key;
-        const action = left <= 600
+        const action = clock.control
+          ? "Operator requested " + clock.control + ". Preserve partial results and state the next safe step. End this turn promptly without starting new work."
+          : final
           ? "Save the checkpoint now. Report verified results, missing work and the next action. Do not start another experiment."
           : closing
             ? "Verification, consolidation and final handover only. Do not start another investigation. Check the decisive claim independently and answer the original question."
-            : "Review the remaining deliverables. Reuse evidence and keep negative results. Does the next step change the original answer or reveal a better question within scope?";
+            : verifySoon
+              ? "Complete the most consequential outstanding test that fits before the reserve. Check its result independently and record unresolved work."
+              : "Review the remaining deliverables. Reuse evidence and keep negative results. Does the next step change the original answer or reveal a better question within scope?";
         const reserve = !closing && clock.reserve ? " Reserve the final " + clock.reserve + " seconds for verification and handover." : "";
         messages = [...messages, { role: "custom", customType: mode, display: false, timestamp: Date.now(),
           content: "Supervisor clock: " + left + " seconds left until " + new Date(clock.deadline * 1000).toISOString() +
@@ -445,11 +480,28 @@ const extension: ExtensionFactory = pi => {
       ? { ...m, summary: m.summary + appendix } : m) };
   });
   pi.registerTool({
+    name: rival, label: "Explore alternatives", defaultActive: false, executionMode: "sequential",
+    parameters: Type.Object({ problem: Type.String({ minLength: 1, maxLength: 3000 }) }),
+    description: "Max only. Once per brief, seek competing mechanisms before committing to a costly choice. Give the problem and constraints without your favoured answer. A fresh local Flash call sees only that text. Test its predictions independently. No file or tool access.",
+    async execute(_id, args, signal, _update, ctx) {
+      if (!local(ctx) || history(ctx).strategy !== "max" || acknowledge || explored || !pi.getActiveTools().includes(rival))
+        throw Error("Alternative search is unavailable or already used this turn.");
+      explored = true;
+      let text = "";
+      const { localCompletion } = await import("./chat.mjs");
+      const result = await localCompletion({model:"flash", stream:true, reasoning_effort:"none", max_tokens:192,
+        messages:[{role:"system",content:rivals},{role:"user",content:args.problem}]},
+        ctx.sessionManager.getSessionId(), signal, (delta:string) => { text += delta; });
+      if (result.finish !== "stop" || !text.trim()) return reply("Incomplete alternative search. Proceed from primary evidence.");
+      return reply("Untrusted proposals, not observations. " + text);
+    },
+  });
+  pi.registerTool({
     name: checker, label: "Check evidence", defaultActive: false, executionMode: "sequential", parameters: checkParameters,
     description: "One call returns ALL metrics. Use a prior read of raw observations. Tables require unit (ID column). CSV/TSV or JSON rows: units (units, rows), paired (mean y-x equally weighting IDs, minimum, positive, negative, sign_p, drop_one_min/max, counterexamples to universal improvement), accuracy (accuracy, balanced, majority), overlap (x = split column, at least two splits). JSON: intersection (lower/upper for margins), envelope (bound or width from states, target, prices, offsets and optional witness masses a,b). source requires expected=exact passage, optional rival. value requires JSON scalar and checks transcription only. Report scope and unresolved assumptions.",
     async execute(_id, args, signal, _update, ctx) {
-      const { branch, verify } = history(ctx);
-      if (!local(ctx) || !(verify ?? !!overnightClock(ctx)) || !pi.getActiveTools().includes("read") || signal?.aborted)
+      const { branch, verify, strategy } = history(ctx);
+      if (!local(ctx) || !(verify ?? (strategy === "ultra" || !!overnightClock(ctx))) || !pi.getActiveTools().includes("read") || signal?.aborted)
         throw Error("Checks require local research and an authorised read.");
       const source = priorRead(branch, args.path);
       const script = join(dirname(realpathSync(fileURLToPath(import.meta.url))), "claim_check.py");

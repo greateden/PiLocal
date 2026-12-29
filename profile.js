@@ -21,8 +21,11 @@
       if (!res.ok || !Object.hasOwn(names,data.mode)) throw Error(data.error || 'Controller unavailable');
       if (!current) menu.replaceChildren(...Object.entries(names).map(([key,name])=>new Option(name,key)));
       current = data.mode;
-      menu.title = hints[current];
-      note.textContent = data.error || (mode ? hints[current] : '');
+      const source = data.plugged === true ? 'AC' : data.plugged === false ? 'Battery' : 'Unknown source';
+      const energy = {automatic:'Automatic',low:'Low Power Mode',high:'High Power Mode'}[data.energyMode];
+      const reading = 'Last check · ' + source + ' · ' + (energy || 'Unknown energy mode');
+      menu.title = reading + '\n' + hints[current];
+      note.textContent = [reading, data.error || (mode ? hints[current] : '')].filter(Boolean).join('. ');
     } catch (e) { note.textContent = e.message; }
     finally {
       if (current) menu.value = current;
@@ -30,5 +33,6 @@
     }
   }
   menu.addEventListener('change',()=>update(menu.value));
+  document.addEventListener('visibilitychange',()=>{ if (!document.hidden && !menu.disabled) update(); });
   update();
 })();

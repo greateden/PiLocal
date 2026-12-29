@@ -3,7 +3,7 @@
 import http from 'node:http';
 import net from 'node:net';
 import { spawn, execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createChat } from './chat.mjs';
@@ -32,8 +32,8 @@ async function profile(req, res) {
       {method:req.method,redirect:'error',signal:AbortSignal.timeout(15000)});
     const data = await upstream.json();
     if (!upstream.ok) return json(res,upstream.status,{error:data.error?.message || data.error || 'Profile unavailable.'});
-    const {mode,error} = data.power ?? data;
-    return json(res,200,{mode,error});
+    const {mode,error,energyMode,plugged} = data.power ?? data;
+    return json(res,200,{mode,error,energyMode,plugged});
   } catch { return json(res,503,{error:'Cannot reach the local controller.'}); }
 }
 const child = spawn(process.execPath, ['/opt/homebrew/bin/pi-web', '--hostname', '127.0.0.1',
@@ -72,7 +72,7 @@ async function overnight(req, res) {
     const input = await body(req);
     if (!input.sessionId || typeof input.sessionId !== 'string') return json(res, 400, { error: 'sessionId is required' });
     if (input.action === 'start') return json(res, 200, await call(['start', '--session-id', input.sessionId, '--hours', String(input.hours)]));
-    if (input.action === 'stop') return json(res, 200, await call(['stop', '--session-id', input.sessionId]));
+    if (['stop','pause','resume'].includes(input.action)) return json(res, 200, await call([input.action, '--session-id', input.sessionId]));
     return json(res, 400, { error: 'Unknown action' });
   } catch (error) { return json(res, 409, { error: error.message }); }
 }
@@ -110,15 +110,19 @@ const server = http.createServer(async (req, res) => {
       return json(res,403,{error:'Use the local Pi Web address.'});
     return overnight(req, res);
   }
-  // Block new interactive generation only after takeover becomes active. Pending
-  // takeover deliberately leaves the already-running interactive turn untouched.
-  const match = req.url?.match(/^\/api\/agent\/([^/?]+)(?:\?.*)?$/);
-  if (req.method === 'POST' && match && !req.url.includes('/lease')) {
+  // Leave an existing interactive turn untouched while takeover is pending.
+  const match = req.url?.match(/^\/api\/agent\/([^/?]+)\/?(?:\?.*)?$/);
+  if (req.method === 'POST' && match && !['new','debug'].includes(match[1])) {
     try {
-      const state = await call(['status', '--session-id', decodeURIComponent(match[1])]);
-      if (state.active && !['waiting_for_pi_web_session', 'starting'].includes(state.phase))
-        return json(res, 409, { error: 'Overnight Run owns this session. Stop it before submitting interactive work.' });
-    } catch { /* Resolver/status errors are handled by Pi Web's normal validation. */ }
+      const id = decodeURIComponent(match[1]);
+      if (!/^[\w-]+$/.test(id)) return json(res, 400, { error: 'Invalid session ID.' });
+      // A new Web session has no transcript until its first turn.
+      if (existsSync(path.join(root, 'state', 'overnight', 'runs', id, 'status.json'))) {
+        const state = await call(['status', '--session-id', id]);
+        if (state.agent_pid_exists || state.active && state.phase !== 'waiting_for_pi_web_session')
+          return json(res, 409, { error: 'Overnight Run owns this session. Stop it before submitting interactive work.' });
+      }
+    } catch { return json(res, 409, { error: 'Cannot verify Overnight ownership. Refresh before submitting work.' }); }
   }
   proxy(req, res);
 });

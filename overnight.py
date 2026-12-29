@@ -29,7 +29,8 @@ DEFAULT_INTERVAL = 300
 MAX_RETRIES = 2
 STALL_SECONDS = 2700
 SHUTDOWN_GRACE_SECONDS = 120
-ACTIVE_PHASES = {"starting", "waiting_for_pi_web_session", "agent_running", "stopping_after_turn", "idle", "retry_wait"}
+ACTIVE_PHASES = {"starting", "waiting_for_pi_web_session", "agent_running", "stopping_after_turn",
+                 "pausing_after_turn", "idle", "retry_wait"}
 
 # The research prompt already belongs to the selected conversation. Never inject a
 # project-specific objective or submit the user's original prompt a second time.
@@ -163,15 +164,36 @@ def session_entries(path: Path, offset: int = 0) -> list[dict]:
     return rows
 
 
-def brief_budget(path: Path, started: float, hours: float) -> tuple[float, int]:
-    """Only shorten an operator budget. Read a narrow opening directive on the active branch."""
-    deadline = started + hours * 3600
+def active_branch(path: Path):
+    """Walk from Pi's last leaf to the root, ignoring abandoned forks."""
     entries = {r["id"]: r for r in session_entries(path) if r.get("id") and r.get("type") != "session"}
-    edits = {}
     leaf = next(reversed(entries), None)
     while leaf in entries:
         row = entries.pop(leaf)
         leaf = row.get("parentId")
+        yield row
+
+
+def persistent_selected(resolved: ResolvedSession) -> bool:
+    for row in active_branch(resolved.session):
+        if row.get("type") == "custom" and row.get("customType") == "local-research-v1":
+            data = row.get("data")
+            if isinstance(data, dict) and data.get("cwd") == str(resolved.project) and "strategy" in data:
+                return data["strategy"] == "persistent"
+    return False
+
+
+def message_text(message: dict) -> str:
+    content = message.get("content", "")
+    return content if isinstance(content, str) else "\n".join(
+        c["text"] for c in content if c.get("type") == "text")
+
+
+def brief_budget(path: Path, started: float, hours: float) -> tuple[float, int]:
+    """Only shorten an operator budget. Read a narrow opening directive on the active branch."""
+    deadline = started + hours * 3600
+    edits = {}
+    for row in active_branch(path):
         if row.get("type") == "context_edit":
             edits.setdefault(row.get("targetId"), row.get("replacement"))
         message = row.get("message", {})
@@ -180,9 +202,7 @@ def brief_budget(path: Path, started: float, hours: float) -> tuple[float, int]:
         visible = edits.get(row["id"], message)
         if not visible:
             continue
-        content = visible.get("content", "")
-        text = content if isinstance(content, str) else "\n".join(
-            c["text"] for c in content if c.get("type") == "text")
+        text = message_text(visible)
         if "\nSupervisor deadline " in text and "OVERNIGHT_GLOBAL_BLOCKED:" in text:
             continue
         # Do not guess from allocation tables, tool output or generated summaries.
@@ -304,8 +324,7 @@ def final_signal(rows: list[dict], returncode: int) -> str | None:
 def repeated_turns(texts: list[str], count: int = 3) -> bool:
     if len(texts) < count:
         return False
-    hashes = [hashlib.sha256(text.encode()).hexdigest() for text in texts[-count:]]
-    return len(set(hashes)) == 1
+    return len(set(texts[-count:])) == 1
 
 
 def evidence_key(rows: list[dict]) -> str | None:
@@ -336,6 +355,46 @@ def track_evidence(state: dict, rows: list[dict]) -> int:
     count = (state.get("same_evidence", 0) + 1 if state.get("last_evidence") == key else 1) if key else 0
     state.update(same_evidence=count, last_evidence=key)
     return count
+
+
+def observation_key(rows: list[dict]) -> str | None:
+    """Only compare read-only steps. Edits, shell jobs and unobserved work are ambiguous."""
+    calls = {}
+    seen = set()
+    for row in rows:
+        message = row.get("message", {})
+        if message.get("role") == "assistant":
+            for item in message.get("content", []):
+                if item.get("type") == "toolCall" and item.get("id"):
+                    calls[item["id"]] = item
+        if message.get("role") != "toolResult":
+            continue
+        tool = message.get("toolName")
+        call = calls.get(message.get("toolCallId"))
+        if tool not in {"read", "grep", "find", "ls", "research_check"} or not call or call.get("name") != tool:
+            return None
+        receipt = (message.get("details") or {}).get("scientificCheck") or {}
+        fields = [tool, call.get("arguments"), bool(message.get("isError")), message.get("content"),
+                  receipt.get("input_sha256"), receipt.get("checker_sha256")]
+        seen.add(hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest())
+    return hashlib.sha256("".join(sorted(seen)).encode()).hexdigest() if seen else None
+
+
+def update_pacing(pace: dict, rows: list[dict], seconds: float, interval: int, reserve: int) -> None:
+    """A changed observation can justify earlier continuation. It never certifies progress."""
+    key = observation_key(rows)
+    recent = pace.get("recent", [])
+    repeat = key is not None and key in recent
+    fresh = key is not None and not repeat and not any(r.get("message", {}).get("isError") for r in rows)
+    # Retain short cycles (A-B-A-B), even across interruption. Unknown activity resets the window.
+    duration = max(1, seconds)
+    estimate = math.ceil((duration + pace.get("estimate_seconds", duration)) / 2)
+    pace.update(recent=(recent + [key])[-3:] if key else [],
+                observation="repeated" if repeat else "changed" if fresh else "unknown",
+                repeats=pace.get("repeats", 0) + 1 if repeat else 0,
+                estimate_seconds=estimate,
+                reserve_seconds=max(reserve, min(300, max(30, estimate))),
+                pause_seconds=min(interval, max(5, min(30, estimate // 4))) if fresh else interval)
 
 
 def process_rows() -> list[tuple[int, int, str]]:
@@ -375,11 +434,12 @@ def status_view(state: dict | None) -> dict:
                     and "overnight.py" in command and "_run" in command
                     and str(view.get("session_id")) in command)
     view["active"] = verified
-    if verified and "deadline" in view:
+    if (verified or phase == "paused") and "deadline" in view:
         view["remaining_seconds"] = max(0, view["deadline"] - time.time())
     view["stale"] = phase in ACTIVE_PHASES and not verified
     if view["stale"]:
         view["effective_phase"] = "stale"
+        view["agent_pid_exists"] = bool(view.get("agent_pid") and process_identity(view["agent_pid"]))
     else:
         view["effective_phase"] = phase
     return view
@@ -489,12 +549,19 @@ def prefix_digest(path: Path, length: int) -> str:
     return digest.hexdigest()
 
 
+def session_in_use(resolved: ResolvedSession, rows: list[tuple[int, int, str]]) -> bool:
+    return any("--session" in command and "overnight.py" not in command and
+               (str(resolved.session) in command or f"--session {resolved.session_id}" in command)
+               for _, _, command in rows)
+
+
 def resume_state(resolved: ResolvedSession, target: Path) -> dict:
     """Call under the session lock. An interruption must never extend the budget."""
     saved = json.loads((target / "status.json").read_text())
     if any(saved.get(k) != v for k, v in resolved.as_dict().items()):
         raise ValueError("Checkpoint target changed")
-    if (not status_view(saved)["stale"] or saved.get("ended") or
+    paused = saved.get("phase") == "paused" and saved.get("result") == "operator_paused"
+    if ((not paused and (not status_view(saved)["stale"] or saved.get("ended"))) or
             saved["phase"] == "stopping_after_turn" or (target / "stop-requested").exists()):
         raise ValueError("Only interrupted runs without a stop request can resume")
     if not math.isfinite(saved["deadline"]) or saved["deadline"] <= time.time():
@@ -502,27 +569,34 @@ def resume_state(resolved: ResolvedSession, target: Path) -> dict:
     if saved.get("retries", 0) > MAX_RETRIES:
         raise ValueError("Retry budget exhausted")
     size = saved.get("session_bytes", 0)
+    interrupted_turn = saved["phase"] in {"agent_running", "pausing_after_turn"}
+    if not saved.get("session_sha256") or (not interrupted_turn and resolved.session.stat().st_size != size):
+        raise ValueError("Session changed or lacks a checkpoint digest. Review it before starting more work.")
     if resolved.session.stat().st_size < size:
         raise ValueError("Session shortened since checkpoint")
-    if saved.get("session_sha256") and prefix_digest(resolved.session, size) != saved["session_sha256"]:
+    if prefix_digest(resolved.session, size) != saved["session_sha256"]:
         raise ValueError("Session changed before the checkpoint")
     if saved.get("agent_pid") and process_identity(saved["agent_pid"]):
         raise ValueError("Previous agent PID still exists. Check the running job first.")
-    if any(str(resolved.session) in command for _, _, command in process_rows()
-           if "overnight.py" not in command and "--session" in command):
+    if session_in_use(resolved, process_rows()):
         raise ValueError("A session process is still running")
     # Pi appends JSONL. Never append another turn to a damaged record.
     with resolved.session.open("rb") as stream:
         for line in stream:
             try:
-                if not isinstance(json.loads(line), dict):
+                if not line.endswith(b"\n") or not isinstance(json.loads(line), dict):
                     raise ValueError("Invalid session entry")
             except (ValueError, UnicodeDecodeError) as error:
                 raise ValueError("Incomplete session record. Preserve and review it before resuming.") from error
-    offset = saved["session_offset"] if saved.get("phase") == "agent_running" else size
+    offset = saved["session_offset"] if interrupted_turn else size
     rows = session_entries(resolved.session, offset)
     if final_signal(rows, 0):
         raise ValueError("Terminal reply already on disk. Review it before starting more work.")
+    for row in session_entries(resolved.session, size):
+        message = row.get("message", {})
+        if row.get("type") == "context_edit" or (message.get("role") == "user" and
+                not message_text(message).removeprefix(RECOVER).removeprefix(PIVOT).startswith(OBJECTIVE + "\nSupervisor deadline ")):
+            raise ValueError("Brief changed after interruption. Review it before starting more work.")
     return saved
 
 
@@ -535,6 +609,7 @@ class Supervisor:
         self.reserve_seconds = reserve_seconds
         self.state_path = state_dir / "status.json"
         self.stop_path = state_dir / "stop-requested"
+        self.pause_path = state_dir / "pause-requested"
         self.log_path = state_dir / "agent.log"
         self.lock = lock_handle
         identity = process_identity(os.getpid())
@@ -545,8 +620,9 @@ class Supervisor:
                       "phase": "starting", "turns": 0, "retries": 0, "last_progress": None,
                       "interval": interval, "reserve_seconds": reserve_seconds,
                       "shutdown_grace_seconds": SHUTDOWN_GRACE_SECONDS}
+        if persistent_selected(resolved):
+            self.state["persistent"] = {"reserve_seconds": max(30, reserve_seconds)}
         self.child: subprocess.Popen | None = None
-        self.finals: list[str] = []
 
     def revalidate(self) -> None:
         current = resolve_session(self.session_id, self.session, self.project)
@@ -570,7 +646,7 @@ class Supervisor:
         # Respect safe stop during a long idle interval, including pending takeover.
         for remaining in range(seconds, 0, -2):
             budget = self.deadline - time.time()
-            if budget <= 0 or self.stop_path.exists():
+            if budget <= 0 or self.stop_path.exists() or self.pause_path.exists():
                 return
             time.sleep(min(2, remaining, budget))
 
@@ -580,7 +656,7 @@ class Supervisor:
         env = {**os.environ, "PI_CODING_AGENT_DIR": str(PI_AGENT), "PI_OFFLINE": "1",
                "PI_LOCAL_OVERNIGHT_UNTIL": str(self.deadline),
                "PI_LOCAL_OVERNIGHT_SESSION": self.session_id,
-               "PI_LOCAL_OVERNIGHT_RESERVE": str(self.reserve_seconds),
+               "PI_LOCAL_OVERNIGHT_RESERVE": str(self.state.get("persistent", {}).get("reserve_seconds", self.reserve_seconds)),
                "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
         # Retain branch reasoning and local review. Hosted collaboration is
         # interactive only, including its otherwise distracting status tool.
@@ -593,7 +669,7 @@ class Supervisor:
             os.chmod(self.log_path, 0o600)
             trace_offset = log.tell()
             # Ownership, hashing and repository checks can outlast the budget.
-            if self.stop_path.exists() or time.time() >= self.deadline:
+            if self.stop_path.exists() or self.pause_path.exists() or time.time() >= self.deadline:
                 return None
             self.child = subprocess.Popen(command, cwd=self.project, env=env, stdin=subprocess.DEVNULL,
                                           stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -606,8 +682,10 @@ class Supervisor:
             while self.child.poll() is None:
                 time.sleep(1)
                 now = time.time()
-                if self.stop_path.exists():
-                    self.state["phase"] = "stopping_after_turn"
+                control = ("stopping_after_turn" if self.stop_path.exists() else
+                           "pausing_after_turn" if self.pause_path.exists() else None)
+                if control and control != self.state["phase"]:
+                    self.state["phase"] = control
                     atomic_json(self.state_path, self.state)
                 if now >= self.deadline:
                     self.state["runtime_reached_with_active_turn"] = True
@@ -674,16 +752,21 @@ class Supervisor:
         final = next((r["message"] for r in reversed(rows) if "message" in r), {})
         if final.get("stopReason") != "stop" or not assistant_text([{"message": final}]):
             code = code or 1
-        if code:
-            self.finals.clear()
-        else:
-            self.finals = [*self.finals[-2:], texts[-1]]
-        if repeated_turns(self.finals):
+        # Keep repetition guards across explicit recovery without copying replies.
+        recent = self.state.get("reply_hashes", [])[-2:]
+        self.state["reply_hashes"] = [] if code else [*recent, hashlib.sha256(texts[-1].encode()).hexdigest()]
+        if repeated_turns(self.state["reply_hashes"]):
             self.state.update(phase="blocked", result="repetitive_agent_output")
             return code
         if not code and track_evidence(self.state, rows) >= 3:
             self.state.update(phase="blocked", result="repeated_negative_evidence")
             return code
+        if not code and "persistent" in self.state:
+            pace = self.state["persistent"]
+            update_pacing(pace, rows, time.time() - self.state["turn_started"], self.interval, self.reserve_seconds)
+            if pace["repeats"] >= 2:
+                self.state.update(phase="blocked", result="repeated_observations")
+                return code
         if self.state.get("runtime_reached_with_active_turn") and time.time() >= self.deadline:
             self.state.update(phase="finished", result="runtime_limit")
             return code
@@ -706,17 +789,26 @@ class Supervisor:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         signal.signal(signal.SIGTERM, lambda *_: self.stop_path.touch())
         self.save_snapshot()
-        prompt = (RECOVER if self.state.get("resumed") else "") + OBJECTIVE
         while True:
             now = time.time()
             if self.stop_path.exists():
                 self.state.update(phase="stopped", result="operator_requested")
                 break
+            if self.pause_path.exists():
+                self.state.update(phase="paused", result="operator_paused")
+                break
             if now >= self.deadline:
                 self.state.update(phase="finished", result="runtime_limit")
                 break
             self.revalidate()
-            self.save_snapshot()
+            # Refuse a competing CLI writer. Close the Web submission window
+            # before asking Pi Web if its existing turn has finished.
+            if self.state["phase"] == "waiting_for_pi_web_session":
+                self.state["phase"] = "starting"
+            rows = self.save_snapshot()
+            if session_in_use(self.resolved, rows):
+                self.state.update(phase="blocked", result="session_in_use")
+                break
             try:
                 busy = web_session_running(self.session_id)
                 self.state.pop("ownership_error", None)
@@ -734,16 +826,27 @@ class Supervisor:
             deadline = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(self.deadline))
             clock = f"Supervisor deadline {deadline}. Respect any earlier user deadline."
             # Avoid starting another discovery turn just before the handover window.
-            handover = self.deadline - self.reserve_seconds
-            closing = self.reserve_seconds > 0 and now + min(self.interval, 300) >= handover
+            pace = self.state.get("persistent", {})
+            reserve = pace.get("reserve_seconds", self.reserve_seconds)
+            handover = self.deadline - reserve
+            # A single Pi turn can contain hours of work. Plan for one bounded
+            # step so a long previous turn cannot force an hours-early handover.
+            estimate = min(DEFAULT_INTERVAL, pace.get("estimate_seconds", 30 if pace else self.interval))
+            closing = reserve > 0 and now + estimate >= handover
             if closing:
                 clock += " Finish now. Verification, consolidation and final handover only. No new investigations."
-            elif self.reserve_seconds:
+            elif reserve:
                 start = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(handover))
                 clock += f" Switch to verification and handover by {start}."
+            if pace.get("repeats"):
+                clock += " Read-only observations recurred. Change the test, establish a dependency or consolidate within the brief."
+            pivot = repeated_turns(self.state.get("reply_hashes", []), 2) or self.state.get("same_evidence", 0) >= 2
+            recover = self.state["retries"] or self.state.get("recovering")
+            prompt = (RECOVER if recover else "") + (PIVOT if pivot else "") + OBJECTIVE
             code = self.launch_turn(f"{prompt}\n{clock}")
             if code is None:
                 continue
+            self.state.pop("recovering", None)
             if self.state["phase"] in {"complete", "blocked", "failed", "finished"}:
                 break
             if code:
@@ -751,23 +854,26 @@ class Supervisor:
                     self.state.update(phase="failed", result="bounded_retries_exhausted")
                     break
                 self.pause(15*self.state["retries"])
-                prompt = RECOVER + OBJECTIVE
                 continue
-            if closing or (self.reserve_seconds and time.time() >= handover):
+            if closing or (not pace and self.reserve_seconds and time.time() >= handover):
                 # A successful exit without the explicit signal is still unverified.
                 self.state.update(phase="finished", result="handover_returned")
                 break
-            pivot = repeated_turns(self.finals, 2) or self.state.get("same_evidence", 0) >= 2
-            prompt = (PIVOT if pivot else "") + OBJECTIVE
             self.state["phase"] = "idle"
+            delay = self.interval
+            if pace:
+                # Leave time for at least one explicit handover request.
+                available = self.deadline - time.time() - pace["reserve_seconds"] - min(DEFAULT_INTERVAL, pace["estimate_seconds"])
+                delay = min(pace["pause_seconds"], max(0, math.ceil(available)))
+                pace["scheduled_pause_seconds"] = delay
             atomic_json(self.state_path, self.state)
-            self.pause(self.interval)
+            self.pause(delay)
         if self.state["turns"]:
             self.state["web_refresh"] = refresh_web_session(self.session_id)
         self.state["ended"] = time.time()
-        self.state["remaining_seconds"] = 0
+        self.state["remaining_seconds"] = max(0, self.deadline - time.time()) if self.state["phase"] == "paused" else 0
         atomic_json(self.state_path, self.state)
-        return 0 if self.state.get("result") in {"agent_reported_completion", "agent_reported_consolidation", "runtime_limit", "operator_requested", "handover_returned"} else 1
+        return 0 if self.state.get("result") in {"agent_reported_completion", "agent_reported_consolidation", "runtime_limit", "operator_requested", "operator_paused", "handover_returned"} else 1
 
 
 def start(args: argparse.Namespace) -> int:
@@ -802,9 +908,12 @@ def start(args: argparse.Namespace) -> int:
                 prior = json.loads(previous.read_text())
                 if prior.get("phase") in ACTIVE_PHASES and prior.get("agent_pid") and process_identity(prior["agent_pid"]):
                     raise ValueError("Previous agent PID still exists. Check the running job first.")
+                if prior.get("phase") in ACTIVE_PHASES | {"paused"} and prior.get("deadline", 0) > started:
+                    raise ValueError("An interrupted run still has time left. Use resume or explicitly stop it first.")
         if previous.exists():
             atomic_json(target / f"status-{time.time_ns()}.json", json.loads(previous.read_text()))
         if not resume and stop_request.exists(): stop_request.unlink()
+        (target / "pause-requested").unlink(missing_ok=True)
     except Exception:
         lock_handle.close()
         raise
@@ -883,6 +992,9 @@ def main() -> int:
     status = sub.add_parser("status", help="show current and historical status without trusting stale PIDs")
     status.add_argument("--session-id")
     status.add_argument("--json", action="store_true")
+    pause = sub.add_parser("pause", help="pause after the current turn while the original clock keeps running")
+    pause.add_argument("--session-id", required=True)
+    pause.add_argument("--json", action="store_true")
     stop = sub.add_parser("stop", help="request a safe stop after the current Pi turn")
     stop.add_argument("--session-id")
     stop.add_argument("--json", action="store_true")
@@ -914,18 +1026,36 @@ def main() -> int:
             states[0]["target"] = resolve_session(args.session_id).as_dict()
         print(json.dumps(states[0] if args.session_id else states, indent=None if args.json else 2))
         return 0
-    if args.action == "stop":
+    if args.action in {"stop", "pause"}:
         states = selected_states(args.session_id)
         active = [state for state in states if state.get("active")]
+        if args.action == "stop" and args.session_id and not active:
+            state = states[0]
+            if state.get("phase") == "paused" or state.get("stale"):
+                target = run_dir(args.session_id)
+                with (target / "controller.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    path = target / "status.json"
+                    saved = json.loads(path.read_text())
+                    if saved.get("session_id") != args.session_id or any(
+                            saved.get(k) != state.get(k) for k in ("pid", "started", "phase", "deadline")):
+                        raise ValueError("Overnight state changed. Recheck status before stopping.")
+                    if saved.get("agent_pid") and process_identity(saved["agent_pid"]):
+                        raise ValueError("Previous agent PID still exists. Check the running job first.")
+                    (target / "stop-requested").touch(mode=0o600)
+                    saved.update(phase="stopped", result="operator_requested", ended=time.time(), remaining_seconds=0)
+                    atomic_json(path, saved)
+                print(json.dumps({"ok": True, "phase": "stopped"}) if args.json else "Overnight run cancelled.")
+                return 0
         if not active:
             raise SystemExit("No verified active overnight run; historical status left unchanged")
         if len(active) != 1:
             raise SystemExit("Multiple active runs; specify --session-id")
         state = active[0]
         target = run_dir(state["session_id"])
-        (target / "stop-requested").touch(mode=0o600, exist_ok=True)
-        result = {"ok": True, "session_id": state["session_id"], "phase": "stop_requested",
-                  "message": "Stop requested; current Pi turn and all saved results are preserved."}
+        (target / (args.action + "-requested")).touch(mode=0o600, exist_ok=True)
+        result = {"ok": True, "session_id": state["session_id"], "phase": args.action + "_requested",
+                  "message": args.action.title() + " requested. The current turn and saved results are preserved."}
         print(json.dumps(result) if args.json else result["message"])
         return 0
     resolved = resolve_session(args.session_id, args.session, args.project)
@@ -937,7 +1067,12 @@ def main() -> int:
         saved = resume_state(resolved, supervisor.state_dir)
         if saved["deadline"] != args.deadline or saved.get("reserve_seconds", 0) != args.reserve_seconds:
             raise ValueError("Resume budget changed")
-        supervisor.state.update(resumed=True, duration_started=saved["duration_started"],
+        # Keep the original opt-in and observation window. Never promote a historical run.
+        supervisor.state.pop("persistent", None)
+        if "persistent" in saved:
+            supervisor.state["persistent"] = saved["persistent"]
+        supervisor.state.update(resumed=True, recovering=saved["phase"] != "paused",
+                                reply_hashes=saved.get("reply_hashes", []), duration_started=saved["duration_started"],
                                 last_evidence=saved.get("last_evidence"), same_evidence=saved.get("same_evidence", 0),
                                 turns=saved["turns"], retries=saved["retries"])
     return supervisor.run()
