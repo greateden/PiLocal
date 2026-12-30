@@ -14,7 +14,8 @@ for (const name of ['auth.json', 'models-store.json', 'sessions', 'bin', 'trust.
   const destination = join(agent, name);
   if (existsSync(original) && !existsSync(destination)) symlinkSync(original, destination);
 }
-for (const name of readdirSync(join(source, 'extensions'))) {
+const shared = join(source, 'extensions');
+for (const name of existsSync(shared) ? readdirSync(shared) : []) {
   const destination = join(extensions, name);
   if (!existsSync(destination)) symlinkSync(join(source, 'extensions', name), destination);
 }
@@ -22,7 +23,12 @@ const extension = join(extensions, 'local-qwen-delegation.ts');
 if (!existsSync(extension)) symlinkSync(join(root, 'delegation.ts'), extension);
 const research = join(extensions, 'local-research.ts');
 if (!existsSync(research)) symlinkSync(join(root, 'research.ts'), research);
-const models = JSON.parse(readFileSync(join(source, 'models.json')));
+function config(name) {
+  const path = join(source, name);
+  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
+}
+const models = config('models.json');
+models.providers ??= {};
 for (const [key, value] of Object.entries(models.providers)) {
   if (!Array.isArray(value.models)) continue;
   if (!value.models.length) delete models.providers[key];
@@ -48,7 +54,7 @@ if (existsSync(localModels)) {
     models.providers[key] = value;
   }
 }
-const settings = JSON.parse(readFileSync(join(source, 'settings.json')));
+const settings = config('settings.json');
 Object.assign(settings, { defaultProvider: 'pi-local', defaultModel: 'flash', defaultThinkingLevel: 'medium' });
 settings.compaction ??= {};
 settings.compaction.modelOverrides ??= {};

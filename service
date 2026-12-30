@@ -12,7 +12,7 @@ api=http://127.0.0.1:30143
 export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 launch_file() {
   "$node" - "$root" "$1" <<'NODE'
-const { writeFileSync } = require('node:fs');
+const { writeFileSync, existsSync } = require('node:fs');
 const [root, label] = process.argv.slice(2);
 const web = label.endsWith('.web');
 const args = ['/opt/homebrew/bin/node', root + (web ? '/overnight-web.mjs' : '/controller.mjs')];
@@ -28,7 +28,7 @@ const field = (k, v) => '<key>' + k + '</key>' + v;
 const log = root + '/logs/' + (web ? 'pi-web' : 'controller') + '.stderr';
 const fields = [
   field('Label', s(label)), field('ProgramArguments', '<array>' + args.map(s).join('') + '</array>'),
-  field('WorkingDirectory', s(web ? require('node:os').homedir() + '/Projects' : root)),
+  field('WorkingDirectory', s(web && existsSync(require('node:os').homedir() + '/Projects') ? require('node:os').homedir() + '/Projects' : root)),
   field('EnvironmentVariables', '<dict>' + Object.entries(env).map(([k,v]) => field(k,s(v))).join('') + '</dict>'),
   field('StandardOutPath', s(log)), field('StandardErrorPath', s(log)),
   field('RunAtLoad', '<true/>'), field('ExitTimeOut', '<integer>20</integer>')
