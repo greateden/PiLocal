@@ -203,7 +203,7 @@ export function idle(status, web, runs, pid, mode = 'night') {
   if (!status.pid || (pid && status.pid !== pid) || status.phase !== 'flash ready' ||
       status.active !== 0 || status.outstanding || status.power.wait || status.queued.flash !== 0 || status.queued.qwen !== 0 ||
       status.suspension.paused !== false || status.suspension.roles.includes('flash') ||
-      !['night', 'day'].includes(mode) || status.power.mode !== mode || status.power.error || status.cooling.error ||
+      !['night', 'day'].includes(mode) || status.power.mode !== mode || status.power.error ||
       !empty(web.runningSessionIds) || !empty(web.subagentsActiveSessionIds ?? []) ||
       !empty(web.awaitingInputSessionIds ?? []) ||
       runs.some(r => r.active))

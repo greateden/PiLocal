@@ -51,13 +51,6 @@ export function thinkingBudget(mode, { chat, body, maxTokens }) {
   return available;
 }
 
-// Balanced runs can heat faster than the automatic fans respond, even after a rest.
-// Request the existing supervised cooling only during hot, active work. Never hold
-// the fans up while waiting for them to fall below the next admission threshold.
-export function dayCooling(active, temp, held) {
-  return active > 0 && (held || Math.max(temp?.cpu_temp_avg, temp?.gpu_temp_avg) >= 74);
-}
-
 export function gate(mode, sample) {
   if (mode === 'standard') return {};
   const limits = profiles[mode];

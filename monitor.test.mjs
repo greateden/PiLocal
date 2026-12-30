@@ -121,7 +121,9 @@ test('dashboard distinguishes zero, idle, unloaded history, and attributed memor
   assert.match(frame, /1,234\.5/);
   assert.match(frame, /Backend footprint +82\.10 GiB/);
   assert.match(frame, /Pool estimate +Not resident/);
-  const detail = render(state, system, 120, Infinity, false, { detailed: true });
+  const power = { sampling: true, sampledAt: Date.now(), rpm: [2020, 2100], temperature: { cpu_temp_avg: 59, gpu_temp_avg: 62 } };
+  const detail = render({ ...state, power }, system, 120, Infinity, false, { detailed: true });
+  assert.match(detail, /CPU 59\.0 °C · GPU 62\.0 °C · Fans 2,020 \/ 2,100 RPM/);
   assert.match(detail, /Running Web chats 2/);
   assert.match(detail, /Footprint 82\.10 GiB · Process RSS 1\.00 GiB/);
   assert.match(detail, /abc12345 · session 01234567/);
@@ -236,6 +238,7 @@ test('keyboard shortcuts dispatch browser, view, help, and quit actions', () => 
   dispatchKey({ sequence: '?' }, actions);
   dispatchKey({ name: 'escape' }, actions);
   dispatchKey({ name: 'q' }, actions);
+  dispatchKey({ name: 'c' }, actions);
   dispatchKey({ name: 'c', ctrl: true }, actions);
   assert.deepEqual(called, ['open', 'details', 'models', 'help', 'closeHelp', 'quit', 'quit']);
 });

@@ -21,7 +21,6 @@ export function dispatchKey(key, actions) {
   if (name === 'l') return actions.models?.();
   if (name === 'o') return actions.open();
   if (name === 'd') return actions.details();
-  if (name === 'c') return actions.cooling();
   if (name === 'h' || key?.sequence === '?') return actions.help();
   if (name === 'escape') return actions.closeHelp();
   if (['up', 'down', 'pageup', 'pagedown', 'home', 'end'].includes(name)) return actions.scroll(name);
@@ -74,7 +73,7 @@ async function main() {
   const hyperlinks = tty && process.env.TERM !== 'dumb' && (process.env.FORCE_HYPERLINK === '1' ||
     ['iTerm.app', 'WezTerm', 'vscode', 'Hyper'].includes(terminal) ||
     Boolean(process.env.VTE_VERSION) || Boolean(process.env.WT_SESSION));
-  let detailed = false, help = false, snapshot, system = {}, openError = '', coolingError;
+  let detailed = false, help = false, snapshot, system = {}, openError = '';
   let modelMenu, modelPending = false, modelRevision = 0;
   let modelMessage = '', modelTone;
   let offset = 0, pageSize = 1, previous = [], alternate = false, rawModeSet = false;
@@ -93,7 +92,7 @@ async function main() {
   function draw() {
     if (stop.signal.aborted) return;
     const view = layout(snapshot, system, output.columns ?? 80, output.rows ?? Infinity, colour,
-      { detailed, help, hyperlinks, openError, coolingError, offset, depth, light, largeType: tty && colour, modelMenu: modelMenu &&
+      { detailed, help, hyperlinks, openError, offset, depth, light, largeType: tty && colour, modelMenu: modelMenu &&
         { ...modelMenu, message: modelMessage, tone: modelTone } });
     offset = view.offset;
     pageSize = view.pageSize;
@@ -167,19 +166,6 @@ async function main() {
     },
     open: () => { void openPiWeb().then((error) => { openError = error; draw(); }); },
     details: () => { detailed = !detailed; help = false; changeView(); },
-    cooling: () => {
-      const modes = ['default', 'smart', 'max'];
-      const mode = modes[(modes.indexOf(snapshot?.cooling?.mode) + 1) % modes.length];
-      void fetch(ctl + '/cooling?' + new URLSearchParams({ mode }), { method: 'POST' })
-        .then(async (response) => {
-          const cooling = await response.json();
-          if (!response.ok) throw new Error(cooling.error?.message ?? 'Could not change cooling mode.');
-          coolingError = undefined;
-          snapshot = { ...snapshot, cooling };
-          draw();
-        })
-        .catch((error) => { coolingError = error.message; draw(); });
-    },
     help: () => { help = !help; changeView(); },
     closeHelp: () => { if (help || detailed) { help = false; detailed = false; changeView(); } },
     scroll: (name) => {

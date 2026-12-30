@@ -20,7 +20,6 @@ const env = { PATH: process.env.PATH, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE:
 if (web) Object.assign(env, { PI_CODING_AGENT_DIR: root + '/pi-agent',
   PI_WEB_SKIP_VERSION_CHECK: '1', PI_OFFLINE: '1',
   PI_WEB_PORT: '30142', PI_WEB_INTERNAL_PORT: '30146' });
-else if (process.env.PI_LOCAL_COOLING_OPTIONAL === '1') env.PI_LOCAL_COOLING_OPTIONAL = '1';
 if (!web && process.env.PI_LOCAL_PROFILE) env.PI_LOCAL_PROFILE = process.env.PI_LOCAL_PROFILE;
 const safe = (x) => x.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 const s = (x) => '<string>' + safe(x) + '</string>';
@@ -65,27 +64,10 @@ stop_job() {
     return 1
   fi
 }
-prepare_cooling() {
-  local probe_exit
-  unset PI_LOCAL_COOLING_OPTIONAL
-  if "$node" "$root/cooling.mjs" probe; then return 0; else probe_exit=$?; fi
-  if [[ "$probe_exit" != 2 ]]; then return "$probe_exit"; fi
-  print -u2 -r -- 'ThermalForge is unavailable; continuing with macOS fan automation and without Smart Max (no sudo required).'
-  export PI_LOCAL_COOLING_OPTIONAL=1
-}
-install_cooling() {
-  local installer="$root/bin/thermalforge"
-  if [[ ! -x "$installer" ]]; then
-    print -u2 -r -- "ThermalForge installer is missing at $installer. See PRODUCTION_RELIABILITY.md."
-    return 1
-  fi
-  /usr/bin/sudo -k -p 'ThermalForge helper administrator password (%u): ' -- "$installer" install || return $?
-  "$node" "$root/cooling.mjs" probe
-}
 case "${1:-}" in
   start)
     if (( EUID == 0 )); then
-      print -u2 -r -- 'Start PiLocal as your normal user. Only the ThermalForge helper runs as root.'
+      print -u2 -r -- 'Start PiLocal as your normal user.'
       exit 1
     fi
     case "${2:-pi}" in
@@ -98,20 +80,18 @@ case "${1:-}" in
     case "$PI_LOCAL_PROFILE" in standard|max|day|night|battery) ;; *) exit 2 ;; esac
     mkdir -p state/qwen/models logs
     "$node" "$root/prepare-pi.mjs"
-    prepare_cooling
     start_job "$controller"
     start_job "$web"
     for i in {1..120}; do
       if snapshot=$(curl -fsS "$api/status" 2>/dev/null); then
         if "$node" -e '
-          const { phase, suspension, cooling, lastError } = JSON.parse(process.argv[1]);
-          const error = cooling?.error || (phase === "error" && lastError);
-          if (error) { console.error(error); process.exit(2); }
-          if (!cooling || !Object.hasOwn(cooling, "ready")) {
+          const { phase, suspension, controllerVersion, lastError } = JSON.parse(process.argv[1]);
+          if (phase === "error" && lastError) { console.error(lastError); process.exit(2); }
+          if (controllerVersion !== 2) {
             console.error("PiLocal is running its previous controller. Stop it before starting this version.");
             process.exit(2);
           }
-          process.exit((cooling.ready || cooling.optional) && (phase === "flash ready" || phase === "suspended" ||
+          process.exit((phase === "flash ready" || phase === "suspended" ||
             phase === "qwen ready" && suspension?.roles.includes("flash")) ? 0 : 1);
         ' "$snapshot"; then
           if curl -fsS "$url/" >/dev/null 2>&1; then
@@ -148,7 +128,6 @@ case "${1:-}" in
     exec "$node" "$root/chat-cpu.mjs" ;;
   papers) shift; exec python3 "$root/papers.py" "$@" ;;
   monitor) exec "$node" "$root/monitor.mjs" ;;
-  cooling-install) install_cooling ;;
   status)
     curl -fsS "$api/status" | /usr/bin/python3 -m json.tool --no-ensure-ascii
     if curl -fsS -o /dev/null "$url/"; then print -r -- "Pi Web $url"; fi
@@ -158,18 +137,10 @@ case "${1:-}" in
       print -u2 -r -- 'Use service stop.'
       exit 2
     fi
-    check_cooling=0
-    if curl -fsS "$api/status" 2>/dev/null | "$node" -e '
-      try {
-        const { cooling } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-        process.exit(cooling && Object.hasOwn(cooling, "ready") && !cooling.optional ? 0 : 1);
-      } catch { process.exit(1); }
-    '; then check_cooling=1; fi
     stop_job "$web"
     stop_job "$controller"
     for i in {1..30}; do
       if ! curl -fsS "$api/status" >/dev/null 2>&1 && ! curl -fsS "$url/" >/dev/null 2>&1; then
-        if (( check_cooling )); then "$node" "$root/cooling.mjs" check-auto; fi
         exit 0
       fi
       sleep 1
@@ -190,5 +161,5 @@ case "${1:-}" in
     "$node" -e 'const [model,prompt,budget]=process.argv.slice(1); console.log(JSON.stringify({model,messages:[{role:"user",content:prompt}],...(Number(budget)?{max_tokens:Number(budget)}:{})}))' "$role" "$prompt" "$budget" |
       curl --fail-with-body -sS -H 'Content-Type: application/json' --data-binary @- "$api/v1/chat/completions"
     print ;;
-  *) print -u2 -r -- "用法 $root/service {start [pi|chat|research] [profile]|chat [--help]|chat-cpu|profile [standard|max|day|night|battery]|status|monitor|stop|papers|cooling-install|ask <flash|qwen> <提示词>|load <flash|qwen>}"; exit 2 ;;
+  *) print -u2 -r -- "用法 $root/service {start [pi|chat|research] [profile]|chat [--help]|chat-cpu|profile [standard|max|day|night|battery]|status|monitor|stop|papers|ask <flash|qwen> <提示词>|load <flash|qwen>}"; exit 2 ;;
 esac

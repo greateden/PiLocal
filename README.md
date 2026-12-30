@@ -96,8 +96,7 @@ Word problems retain model reasoning.
 
 `./service start chat` selects Battery (25% duty target). For AC use
 `./service start research` for Night (50%) or `./service profile day` (80%).
-Night and Battery leave fans automatic. Day and Max can use an existing
-ThermalForge helper. Without it, macOS manages the fans. Standard power
+macOS manages the fans on every profile. Standard power
 has no duty gate. Admission waits cannot cap an in-flight request's heat.
 Use `./service profile` to check source and macOS energy mode separately.
 Prefer one stream on battery and in Low Power Mode.

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import research from './research.ts';
-import { dayCooling, gate, Power, thinkingBudget } from './power.mjs';
+import { gate, Power, thinkingBudget } from './power.mjs';
 
 function fixture() {
   let command, strategy, check, tool, before, context, toolCall, compact, active = ['read'];
@@ -223,12 +223,7 @@ test('admission uses AC, battery, pressure, heat and fan feedback independently'
   assert.equal(gate('night', { ...normal, fans: [{ rpm: 3000 }] }).wait, 'fan speed');
 });
 
-test('balanced cooling follows active heat and releases even if work is queued',()=>{
-  const hot={cpu_temp_avg:65,gpu_temp_avg:75};
-  assert.equal(dayCooling(1,normal.temp,false),false);
-  assert.equal(dayCooling(1,hot,false),true);
-  assert.equal(dayCooling(1,normal.temp,true),true);
-  assert.equal(dayCooling(0,hot,true),false);
+test('admission waits at each temperature threshold', () => {
   for (const [mode,temperature] of [['day',68],['night',65],['battery',63]])
     assert.equal(gate(mode,{...normal,temp:{...normal.temp,gpu_temp_avg:temperature}}).wait,'cooling');
 });

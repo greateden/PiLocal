@@ -40,7 +40,7 @@ test('paired assignment is balanced within strategies and reproducible', () => {
 
 test('reject active or changed controller, non-night power, Web and supervised work', () => {
   const status = { phase: 'flash ready', pid: 4, active: 0, queued: { flash: 0, qwen: 0 },
-    suspension: { paused: false, roles: [] }, power: { mode: 'night' }, cooling: {} };
+    suspension: { paused: false, roles: [] }, power: { mode: 'night' } };
   const web = { runningSessionIds: [], subagentsActiveSessionIds: [] };
   idle(status, web, [], 4);
   idle(status, { runningSessionIds: [] }, [], 4);

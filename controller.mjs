@@ -9,8 +9,7 @@ import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { Telemetry } from './telemetry.mjs';
 import { relayStream } from './stream.mjs';
-import { Cooling } from './cooling.mjs';
-import { Power, pairable, profiles, dayCooling, thinkingBudget } from './power.mjs';
+import { Power, pairable, profiles, thinkingBudget } from './power.mjs';
 
 import { homedir } from 'node:os';
 
@@ -102,25 +101,6 @@ const exec = promisify(execFile);
 const makePower = () => new Power(window => log('power_window', window));
 let power = makePower();
 let changingProfile = false;
-const coolingMode = name => name === 'battery' || name === 'night' ? 'default' : 'smart';
-
-const cooling = new Cooling((error) => {
-  console.error(error);
-  log('cooling_error', { error });
-}, { optional: process.env.PI_LOCAL_COOLING_OPTIONAL === '1' });
-function updateCooling() {
-  // Short conversations on the standard profile leave the fans under macOS
-  // control. Keep any ongoing research hold and explicit maximum mode intact.
-  const watchDay = power.mode === 'day' && active > 0;
-  const busy = power.mode === 'day' ? dayCooling(active, power.sample?.temp, cooling.held) :
-    [...jobs.values()].some(job => (!job.chat || power.mode === 'max') &&
-      (job.admitted || (!job.cancelled && !suspended(job.role))));
-  cooling.update(busy);
-  // Keep the watchdog heartbeat through any pending ramp and the full cooldown.
-  if (shuttingDown || coolingTimer || cooling.status.optional) return;
-  if (watchDay || busy || cooling.held || cooling.updating || cooling.status.mode === 'max' || cooling.status.error)
-    coolingTimer = setTimeout(() => { coolingTimer = null; updateCooling(); }, watchDay && !busy ? 350 : 1000);
-}
 
 async function assertHeadroom(role) {
   const { stdout: stats } = await exec('/usr/bin/vm_stat', { encoding: 'utf8', timeout: 3000 });
@@ -414,7 +394,6 @@ async function runJob(job, waitsMs) {
   active++;
   job.admitted = true;
   try {
-    updateCooling();
     stage(job, role === 'qwen' ? 'token check' : 'backend wait');
     log('admitted', { id, role, active, waiting: queues[role].length, pid: backend.child.pid,
       admissionMs: Math.round((started - job.created) * 1000), waitsMs });
@@ -488,7 +467,6 @@ async function runJob(job, waitsMs) {
     active--;
     power.finish((now() - started) * 1000);
     job.admitted = false;
-    updateCooling();
     stage(job, 'draining');
     if (role === 'flash' && backend?.role === role && job.usage) void sampleBackend(backend).catch(() => {});
     stage(job, role === 'qwen' ? 'awaiting Flash-Next' : 'replying');
@@ -730,7 +708,7 @@ function monitorSnapshot(engine) {
     };
   });
   return { phase, phaseAge: at - phaseSince, activeModel: instance?.role ?? null,
-    handoff, errorRole, cooling: cooling.status, rows, resident: residentToken(), modelOperation: modelOperation &&
+    handoff, errorRole, power: power.status, rows, resident: residentToken(), modelOperation: modelOperation &&
       { action: modelOperation.action, role: modelOperation.role }, summaries: telemetry.summaries() };
 }
 
@@ -744,21 +722,20 @@ const server = createServer(async (req, res) => {
     return reply(res, 200, { phase, controllerPid: process.pid, activeModel: backend?.role ?? null, pid: backend?.child.pid ?? null,
       backendLog: backend?.logfile ?? null, active, outstanding: jobs.size, queued: Object.fromEntries(
         Object.entries(queues).map(([role, jobs]) => [role, jobs.filter((job) => !job.cancelled).length])),
-      cooling: cooling.status,
+      controllerVersion: 2,
       lastError, roles, suspension, power: power.status });
   }
   if (method === 'POST' && changingProfile) return reply(res, 503, { error: { message: 'Profile change in progress' } });
   if (method === 'POST' && route?.startsWith('/profile?')) {
     const mode = new URLSearchParams(route.slice('/profile?'.length)).get('mode');
     if (!Object.hasOwn(profiles, mode)) return reply(res, 400, { error: 'Unknown power profile' });
-    if (running || shuttingDown || jobs.size || modelOperation || !cooling.status.ready && !cooling.status.optional)
+    if (running || shuttingDown || jobs.size || modelOperation)
       return reply(res, 409, { error: 'Select a profile while idle' });
     changingProfile = true;
     const next = mode === power.mode ? power : makePower();
     try {
       next.select(mode);
       await Promise.all([next.checkSource(), next.refreshEnergy()]);
-      if (!cooling.status.optional && cooling.status.mode !== coolingMode(mode)) await cooling.select(coolingMode(mode));
       if (next !== power) {
         power.stop();
         power = next;
@@ -771,28 +748,11 @@ const server = createServer(async (req, res) => {
       if (next !== power) next.stop();
       changingProfile = false;
       if (!running) power.idle();
-      updateCooling();
     }
   }
   if (method === 'GET' && route === '/v1/models') {
     return reply(res, 200, { object: 'list', data: Object.keys(roles).map(id =>
       ({ id, object: 'model', created: 0, owned_by: 'local' })) });
-  }
-  if (method === 'GET' && route === '/cooling/status') {
-    return reply(res, cooling.status.error ? 503 : 200, cooling.status);
-  }
-  if (method === 'POST' && route?.startsWith('/cooling?')) {
-    const query = new URLSearchParams(route.slice('/cooling?'.length));
-    const mode = query.get('mode');
-    if (!['default', 'smart', 'max'].includes(mode)) {
-      return reply(res, 400, { error: { message: 'Cooling mode must be default, smart or max.' } });
-    }
-    if (shuttingDown || !cooling.status.ready) {
-      return reply(res, 503, { error: { message: cooling.status.error ?? 'Cooling is unavailable.' } });
-    }
-    try { reply(res, 200, await cooling.select(mode)); updateCooling(); }
-    catch (error) { reply(res, error.status ?? 500, { error: { message: error.message } }); }
-    return;
   }
   if (method === 'GET' && route === '/monitor') {
     const instance = backend;
@@ -816,9 +776,6 @@ const server = createServer(async (req, res) => {
   if (method !== 'POST' || route !== '/v1/chat/completions') return reply(res, 404, {});
   if (power.child && power.error) return reply(res, 503, { error: { message: power.error } });
   if (shuttingDown) return reply(res, 503, { error: { message: '服务正在停止' } });
-  if ((!cooling.status.ready && !cooling.status.optional) || cooling.status.error) {
-    return reply(res, 503, { error: { message: cooling.status.error ?? 'Cooling is initialising.' } });
-  }
   try {
     const { role, body, maxTokens, chat, session, webSession } = await readRequest(req);
     const id = randomUUID();
@@ -844,7 +801,6 @@ const server = createServer(async (req, res) => {
       }
     });
     queues[role].push(job);
-    updateCooling();
     log('queued', { id, role, waiting: queues[role].filter((item) => !item.cancelled).length,
       ...(job.session ? { session: job.session } : {}),
       ...(typeof reference === 'string' && /^[a-f0-9-]{36}$/.test(reference) ? { piTurn: reference } : {}) });
@@ -853,14 +809,10 @@ const server = createServer(async (req, res) => {
     reply(res, error.status ?? 400, { error: { message: error.message } });
   }
 });
-let coolingTimer;
-if (import.meta.main) server.listen(30143, '127.0.0.1', async () => {
+if (import.meta.main) server.listen(30143, '127.0.0.1', () => {
   try {
     power.select(process.env.PI_LOCAL_PROFILE || 'standard');
-    await cooling.start(coolingMode(power.mode));
-    if (!shuttingDown) {
-      schedule();
-    }
+    if (!shuttingDown) schedule();
   } catch (error) {
     setPhase('error');
     lastError = error.message;
@@ -871,8 +823,6 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   power.stop();
-  clearTimeout(coolingTimer);
-  const restoration = cooling.stop().catch(() => { process.exitCode = 1; });
   server.close();
   for (const job of [...queues.flash.splice(0), ...queues.qwen.splice(0)]) {
     finishJob(job, new Error('服务正在停止'));
@@ -882,8 +832,7 @@ async function shutdown() {
   if (child) child.kill('SIGTERM');
   const kill = setTimeout(() => child?.kill('SIGKILL'), 8000);
   try { await loop; await unload(); } finally { clearTimeout(kill); server.closeAllConnections(); }
-  await restoration;
-  log('stopped', { coolingError: cooling.status.error });
+  log('stopped');
 }
 if (import.meta.main) {
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, shutdown);

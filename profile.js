@@ -5,9 +5,9 @@
   const note = document.querySelector('[data-profile-note]');
   const names = { standard:'Standard', max:'Max · AC', day:'Day · AC', night:'Night · AC', battery:'Battery' };
   const hints = {
-    standard:'Original behaviour. Automatic fans for Chat and Smart Max for research.',
-    max:'Full throughput and Smart Max during requests.',
-    day:'80% duty target. Smart Max can engage during hot requests. Waits for cooling before new work.',
+    standard:'Full duty. No sensor-based admission checks.',
+    max:'Full duty on AC with admission checks.',
+    day:'80% duty target. Waits for temperature and fan speed to fall before new work.',
     night:'Quiet AC target. A long request can still raise fan speed.',
     battery:'25% duty target. New work pauses at 30% charge on battery.'
   };

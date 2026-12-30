@@ -182,7 +182,7 @@ function card(r, hist, width, room, paint, largeType, stacked) {
 function guide() {
   return [
     'Keyboard',
-    'O opens ' + webURL + ' in Pi Web. C cycles Default/Smart/Max cooling. D toggles diagnostics. L Models opens model management. H or ? opens this guide. Esc returns. Q or Ctrl-C quits.',
+    'O opens ' + webURL + ' in Pi Web. D toggles diagnostics. L Models opens model management. H or ? opens this guide. Esc returns. Q or Ctrl-C quits.',
     '↑ and ↓ scroll. PgUp and PgDn move a page. Home and End jump to either end.',
     'In Models, use ↑ or ↓ and Enter. Unloading holds affected requests until you load a model. Esc cancels or closes.',
     '', 'Throughput',
@@ -198,15 +198,11 @@ function guide() {
 function diagnostics(state, system, rows) {
   const result = ['Controller', clean(state?.phase ?? 'Unreachable') + ' · ' + age(state?.phaseAge) +
     (state?.handoff ? ' · ' + clean(state.handoff) : '') + '   /   Running Web chats ' + count(system.web)];
-  const cooling = state?.cooling;
-  if (cooling) {
-    const temperature = known(cooling.temperatureC) ? cooling.temperatureC.toFixed(1) + ' C' : dash;
-    const mode = cooling.mode === 'smart' ? 'Smart Max' : title(cooling.mode);
-    result.push('Cooling ' + mode + ' · ' + temperature);
-    for (const fan of cooling.fans ?? []) {
-      result.push('Fan ' + fan.index + ' · ' + fan.mode + ' · Target ' + fan.target_rpm +
-        ' RPM · Measured ' + fan.actual_rpm + ' RPM');
-    }
+  const power = state?.power;
+  if (power?.sampling && known(power.sampledAt)) {
+    const { cpu_temp_avg: cpu, gpu_temp_avg: gpu } = power.temperature ?? {};
+    result.push('CPU ' + speed(cpu) + ' °C · GPU ' + speed(gpu) + ' °C · Fans ' +
+      (power.rpm?.map(count).join(' / ') || dash) + ' RPM · ' + age((Date.now() - power.sampledAt) / 1000) + ' ago');
   }
   for (const r of rows) {
     const hist = state?.summaries?.[r.role] ?? {};
@@ -275,8 +271,6 @@ export function layout(state, system = {}, width = 80, height = Infinity, colour
   if (heightBudget >= 33) top.push('');
   if (heightBudget >= 17) top.push(paint(rule(w), 'edge'));
   if (heightBudget >= 26) top.push('');
-  const coolingError = opts.coolingError ?? state?.cooling?.error;
-  if (coolingError) top.push(...wrapTextWithAnsi(paint(clean(coolingError), 'red'), w));
   if (opts.openError) top.push(...wrapTextWithAnsi(paint('Open Pi Web failed · ' + clean(opts.openError), 'red'), w));
   const pressure = system.pressure;
   const pressureInk = { normal: 'green', warning: 'amber', critical: 'red' }[pressure] ?? 'muted';
