@@ -64,5 +64,15 @@ settings.compaction.modelOverrides['pi-local/flash'] = {
   reserveTokens: Math.max(flash.output, flash.context - 131072), keepRecentTokens: 24000,
 };
 settings.compaction.modelOverrides['pi-local/qwen'] = { reserveTokens: qwen.output, keepRecentTokens: 24000 };
+// Keep private provider limits outside the public model catalogue.
+const limits = join(agent, 'limits.json');
+if (existsSync(limits)) {
+  for (const {provider, id, contextWindow, maxTokens, compaction} of JSON.parse(readFileSync(limits))) {
+    if (provider === 'pi-local') continue;
+    const model = models.providers[provider]?.models?.find(m => m.id === id);
+    if (model) Object.assign(model, {contextWindow, maxTokens});
+    if (compaction) settings.compaction.modelOverrides[provider + '/' + id] = compaction;
+  }
+}
 writeFileSync(localModels, JSON.stringify(models, null, 2) + '\n', { mode: 0o600 });
 writeFileSync(join(agent, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 });
