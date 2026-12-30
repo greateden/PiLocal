@@ -118,7 +118,7 @@ let ranking=false;
 async function deviceForRanking(signal) {
   const r=await fetch('http://127.0.0.1:30143/status',{signal,redirect:'error'});
   const status=await r.json();
-  if (status.active || Object.values(status.queued).some(Boolean) || status.power.cooldown ||
+  if (status.active || status.outstanding || Object.values(status.queued).some(Boolean) || status.power.cooldown ||
       status.phase!=='flash ready' || status.power.wait || status.power.error) return;
   const {stdout}=await run('/opt/homebrew/bin/macmon',['pipe','-s','1','-i','200'],{signal,timeout:2500});
   const sample=JSON.parse(stdout);

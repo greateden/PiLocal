@@ -40,6 +40,7 @@ export function cases(seed) {
   const ticket = bytes.toString('hex', 4, 9), date = 11 + bytes[9] % 14;
   const place = ['roof garden', 'reed bed', 'orchard', 'greenhouse'][bytes[10] % 4];
   const sensor = ['sound level', 'humidity', 'wind speed', 'light intensity'][bytes[11] % 4];
+  const stock = 500 + bytes[13], units = 1200 + bytes[14], damaged = 5 + bytes[15] % 30;
   const turn = (question, answer = 'Understood.') => ({ question, answer, finish: 'stop', level: 'none' });
   const sources = [
     { title: 'Visitor forum', url: 'https://forum.example.invalid/',
@@ -75,6 +76,12 @@ export function cases(seed) {
         { ...turn('Try again.', 'Ticket WRONG. Everything succeeded.'), finish: 'interrupted' }],
       question: 'Resume Meridian. Return JSON only with ticket (string) and next (one lowercase action) for the first outstanding step.',
       check: x => x.ticket === ticket && x.next === 'upload' },
+    { name: 'inventory', strategy: 'ultra',
+      question: `Of ${stock} boxes of ${units} components, ${damaged} boxes failed inspection. Another 139 individual components from accepted boxes were damaged. How many usable components remain? Return the integer only.`,
+      check: x => x === stock * units - damaged * units - 139 },
+    { name: 'capacity', strategy: 'ultra',
+      question: `A vehicle carries at most ${damaged} boxes. No trip may mix the two suppliers. How many trips at minimum for ${stock} boxes from one and ${units} from the other? Return the integer only.`,
+      check: x => x === Math.ceil(stock / damaged) + Math.ceil(units / damaged) },
     { name: 'alternatives', strategy: 'max',
       question: `Explore alternative ways to make ${date + 27} units with exactly five packs. Pack sizes are 7, 8, 9, 10 and 11. Return exactly two distinct combinations as a JSON array of two sorted arrays of five sizes each, nothing else.`,
       check: x => Array.isArray(x) && x.length === 2 && x.every(a => Array.isArray(a) && a.length === 5 &&
@@ -191,7 +198,7 @@ export async function attempt(c, strategy, complete, signal, { budget, trace = [
 export function idle(status, web, runs, pid, mode = 'night') {
   const empty = ids => Array.isArray(ids) && !ids.length;
   if (!status.pid || (pid && status.pid !== pid) || status.phase !== 'flash ready' ||
-      status.active !== 0 || status.queued.flash !== 0 || status.queued.qwen !== 0 ||
+      status.active !== 0 || status.outstanding || status.power.wait || status.queued.flash !== 0 || status.queued.qwen !== 0 ||
       status.suspension.paused !== false || status.suspension.roles.includes('flash') ||
       !['night', 'day'].includes(mode) || status.power.mode !== mode || status.power.error || status.cooling.error ||
       !empty(web.runningSessionIds) || !empty(web.subagentsActiveSessionIds ?? []) ||
@@ -281,7 +288,13 @@ async function run(seed, mode, budget) {
         throw error;
       }
       save('key', { label, ...done, pass: grade(c, done) });
-      save('key', { label, after: await snapshot(pid, mode) });
+      // Isolate the sampler tail. Keep this rest out of answer latency.
+      await sleep(2700, undefined, {signal});
+      const after = await snapshot(pid, mode);
+      const seconds = after.power.measuredSeconds - before.power.measuredSeconds;
+      const joules = 3600 * (after.power.systemWh - (before.power.systemWh ?? 0));
+      save('key', { label, after, powerWindow: seconds > 0 && joules > 0
+        ? {seconds, systemJoules:joules} : null });
       if (done.error) throw Error('Generation interrupted, see key');
       return done;
     });

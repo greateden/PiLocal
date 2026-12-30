@@ -14,6 +14,7 @@ async function getJSON(url) {
 }
 
 function assertIdle(status) {
+  assert.equal(status.outstanding ?? 0, 0, 'controller has pending work');
   assert.equal(status.active, 0, 'controller has active inference requests');
   for (const [role, queued] of Object.entries(status.queued)) {
     assert.equal(queued, 0, `${role} has queued inference requests`);

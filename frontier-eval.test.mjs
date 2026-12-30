@@ -48,7 +48,7 @@ test('reject active or changed controller, non-night power, Web and supervised w
   assert.throws(() => idle(day, web, [], 4));
   idle(day, web, [], 4, 'day');
   assert.throws(() => idle(status, web, [], 4, 'day'));
-  for (const change of [{ pid: 3 }, { active: 1 }, { queued: { flash: 0, qwen: 1 } }, { power: { mode: 'standard' } }])
+  for (const change of [{ pid: 3 }, { active: 1 }, { outstanding: 1 }, { power: { mode: 'night', wait: 'cooling' } }, { queued: { flash: 0, qwen: 1 } }, { power: { mode: 'standard' } }])
     assert.throws(() => idle({ ...status, ...change }, web, [], 4));
   assert.throws(() => idle(status, { ...web, runningSessionIds: ['busy'] }, []));
   assert.throws(() => idle(status, { ...web, subagentsActiveSessionIds: ['busy'] }, []));

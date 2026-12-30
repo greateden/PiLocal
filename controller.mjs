@@ -708,7 +708,7 @@ const server = createServer(async (req, res) => {
   if (method === 'GET' && route === '/status') {
     await power.refreshEnergy();
     return reply(res, 200, { phase, controllerPid: process.pid, activeModel: backend?.role ?? null, pid: backend?.child.pid ?? null,
-      backendLog: backend?.logfile ?? null, active, queued: Object.fromEntries(
+      backendLog: backend?.logfile ?? null, active, outstanding: jobs.size, queued: Object.fromEntries(
         Object.entries(queues).map(([role, jobs]) => [role, jobs.filter((job) => !job.cancelled).length])),
       cooling: cooling.status,
       lastError, roles, suspension, power: power.status });
