@@ -139,11 +139,10 @@ function witness(rows: any[], quote: string, allowError: boolean, field = "quote
   for (const { id, m, text } of observations(rows)) {
     observed = true;
     if (m.isError && !allowError) continue;
-    // A clipped numeric prefix can reverse a gate, e.g. 10 from 100 or 0 from 0.52.
-    const found = text.split(quote);
-    if (found.some((s, i) => i < found.length - 1 &&
-      !(/^\d/.test(quote) && /[\d.+−-]$/.test(s)) &&
-      !(/\d$/.test(quote) && /^(?:\d|[.,]\d|[eE][+-]?\d)/.test(found[i+1])))) {
+    // A clipped number can reverse a gate. Match a whole value, including any denominator.
+    for (let i = text.indexOf(quote); i >= 0; i = text.indexOf(quote, i + 1)) {
+      if (/^\d/.test(quote) && /(?:[\d.+−-]|\d[,/eE])$/.test(text.slice(Math.max(0, i - 2), i))) continue;
+      if (/\d$/.test(quote) && /^(?:\d|%|[.,/]\d|[eE][+-]?\d)/.test(text.slice(i + quote.length))) continue;
       if (decisive && m.toolName === "bash" && possibleFailure(text))
         throw Error("This shell output also shows a possible failure. Inspect the saved result separately before a decisive outcome, or record the limitation.");
       return { id, toolCallId: m.toolCallId, tool: m.toolName, quote,
@@ -208,8 +207,9 @@ function handover(branch: any[], prep: any, enabled: boolean, lastRecord?: any) 
   const users = past.filter(m => m.role === "user").map(text)
     .filter(s => !(s.includes("Continue the existing research objective in this session within") &&
       s.includes("OVERNIGHT_GLOBAL_BLOCKED:") && s.includes("\nSupervisor deadline ")));
+  const omitted = "\n[omitted, check original]\n";
   const clip = (s: string, n: number) => s.length <= n ? s :
-    s.slice(0, n/2) + "\n[omitted, check original]\n" + s.slice(-n/2);
+    s.slice(0, n/2) + omitted + s.slice(-n/2);
   const last = past.findLast(m => m.role === "assistant" && m.stopReason === "stop");
   const { read, written, edited: changes } = prep.fileOps;
   const modifiedFiles = [...new Set<string>([...written, ...changes])];
@@ -244,8 +244,12 @@ function handover(branch: any[], prep: any, enabled: boolean, lastRecord?: any) 
   // of the concatenated text can silently lose those restrictions.
   const divider = "\n\n--- user ---\n";
   const all = users.join(divider);
-  const scoped = all.length <= 20000 ? all :
-    clip(users.map(s => clip(s, Math.max(1200, Math.floor(19500 / users.length)))).join(divider), 20000);
+  // Share unused space from short corrections across longer messages.
+  const share = Math.floor(20000 / (users.length || 1)) - divider.length;
+  const spare = users.reduce((n, s) => n + Math.max(0, share - s.length), 0);
+  const long = users.filter(s => s.length > share).length;
+  const limit = Math.max(80, share + Math.floor(spare / (long || 1)) - omitted.length);
+  const scoped = all.length <= 20000 ? all : clip(users.map(s => clip(s, limit)).join(divider), 20000);
   const summary = [
     "Continuing the same branch. Earlier user messages follow in order. Later corrections take precedence. A first-reply instruction applies only to that reply.",
     scoped,
@@ -590,15 +594,15 @@ const extension: ExtensionFactory = pi => {
         const check = decisive ? witness(rows, control ?? "", false, "control", true) : undefined;
         if (decisive && /\b(?:verdict|decision)["']?\s*[:=]\s*["']?(?:partial|mixed|inconclusive|undetermined)\b/i.test(evidence.quote))
           throw Error("The quoted decision is unresolved. Record inconclusive and distinguish any individual prediction that failed.");
-        if (decisive && /(?:\b|_)(?:pass(?:ed)?|usable|valid|ok)["']?\s*[:=]\s*(?:false|no|0(?![.\d]))\b/i.test(evidence.quote + "\n" + check!.quote))
+        if (decisive && /(?:\b|_)(?:pass(?:ed)?|usable|valid|ok)["']?\s*[:=]\s*["']?(?:false|no|0(?![.\d]))\b/i.test(evidence.quote + "\n" + check!.quote))
           throw Error("A quoted check reports failure. Record instrument or inconclusive and report the limitation.");
         if (check && /\b(?:fail(?:s|ed|ure)?|invalid|not passed|pass(?:ed)?\s*[:=]\s*(?:false|no|0))\b|未通過|未通过/iu.test(check.quote))
           throw Error("This control reports failure. Use instrument and repair before drawing conclusions.");
         if (decisive) {
-          const counts = check!.quote.match(/\b(\d+)\s*\/\s*(\d+)\s+min(?:imum)?\s*[:=]\s*(\d+)\s*\/\s*(\d+)\b/i);
-          if (counts) {
-            const [hits, total, min, denom] = counts.slice(1).map(Number);
-            if (!total || !denom || hits > total || min > denom || hits * denom < min * total)
+          const minima = /([+−-]?\d+)\s*\/\s*([+−-]?\d+)\s+min(?:imum)?\s*[:=]\s*([+−-]?\d+)\s*\/\s*([+−-]?\d+)\b/gi;
+          for (const counts of check!.quote.matchAll(minima)) {
+            const [hits, total, min, denom] = counts.slice(1).map(s => BigInt(s.replace("−", "-")));
+            if (hits < 0 || min < 0 || total <= 0 || denom <= 0 || hits > total || min > denom || hits * denom < min * total)
               throw Error("Control below minimum or malformed. Record instrument and check the measurement.");
           }
           const verdict = intervalVerdict(last.interval, evidence.quote);

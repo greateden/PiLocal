@@ -293,6 +293,31 @@ test('numeric fragments and failed controls cannot establish a decisive outcome'
   await assert.rejects(f.run({...plan,change:'New independent replication supplied'}),/Near-repeat/);
 });
 
+test('numeric evidence keeps denominators and percent signs', async () => {
+  const f = fixture();
+  f.set('on');
+  await f.run(plan);
+  f.result('hits=9/12 shared units, gain=50%, control=ok');
+  for (const quote of ['hits=9', '12 shared units', 'gain=50'])
+    await assert.rejects(f.run({...decision, quote}), /matching/);
+  await f.run({...decision, quote:'hits=9/12 shared units, gain=50%'});
+});
+
+test('every quoted minimum must pass, even beyond floating-point precision', async () => {
+  const f = fixture();
+  f.set('on');
+  await f.run(plan);
+  const pass = 'hits=9/10 minimum=9/10';
+  const fail = 'hits=9007199254740992/9007199254740993 minimum=1/1';
+  const multiple = pass + ', calibration=1/10 minimum=2/10';
+  const malformed = 'hits=-9/10 minimum=9/10';
+  f.result('gain=-7 ' + multiple + ' ' + fail + ' ' + malformed + ' "valid":"false"');
+  await assert.rejects(f.run({...decision, control:'"valid":"false"'}), /failure/);
+  for (const control of [multiple, fail, malformed])
+    await assert.rejects(f.run({...decision, control}), /below minimum/);
+  await f.run({...decision, control:pass});
+});
+
 test('pause static repetition only within the active turn and only on unchanged results',()=>{
   const f=fixture();
   f.set('on');
@@ -679,7 +704,9 @@ test('Persistent carries middle corrections across a second automatic compaction
   f.choose('persistent');
   const user = (id,content) => ({id,message:{role:'user',content}});
   f.branch.push(user('a','Initial objective. '+'x'.repeat(21000)),
+    ...Array.from({length: 12}, (_, i) => user('early'+i, 'x'.repeat(1700))),
     user('b','Withdrawn scope.'), {type:'context_edit',targetId:'b',replacement:{content:'Only offline controls.'}},
+    ...Array.from({length: 12}, (_, i) => user('late'+i, 'y'.repeat(1700))),
     user('c','y'.repeat(21000)+' Last constraint.'), {id:'keep'});
   const preparation = {firstKeptEntryId:'keep',tokensBefore:50000,
     fileOps:{read:new Set(),written:new Set(),edited:new Set()}};

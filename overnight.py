@@ -550,9 +550,21 @@ def prefix_digest(path: Path, length: int) -> str:
 
 
 def session_in_use(resolved: ResolvedSession, rows: list[tuple[int, int, str]]) -> bool:
-    return any("--session" in command and "overnight.py" not in command and
-               (str(resolved.session) in command or f"--session {resolved.session_id}" in command)
-               for _, _, command in rows)
+    if any("--session" in command and "overnight.py" not in command and
+           (str(resolved.session) in command or f"--session {resolved.session_id}" in command or
+            f"--session-id {resolved.session_id}" in command) for _, _, command in rows):
+        return True
+    # Pi replaces its argv with "pi" at startup and closes the transcript between
+    # writes. An existing CLI in this project can no longer be ruled out.
+    hidden = [str(pid) for pid, _, command in rows if command.strip() == "pi"]
+    if not hidden:
+        return False
+    try:
+        probe = subprocess.run(["lsof", "-nP", "-a", "-p", ",".join(hidden), "-d", "cwd",
+                                "-Fp", "--", str(resolved.project)], capture_output=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return bool(probe.stdout or probe.stderr) or probe.returncode != 1
 
 
 def resume_state(resolved: ResolvedSession, target: Path) -> dict:
@@ -592,7 +604,8 @@ def resume_state(resolved: ResolvedSession, target: Path) -> dict:
     rows = session_entries(resolved.session, offset)
     if final_signal(rows, 0):
         raise ValueError("Terminal reply already on disk. Review it before starting more work.")
-    for row in session_entries(resolved.session, size):
+    # A periodic snapshot can include changes made since the turn started.
+    for row in rows:
         message = row.get("message", {})
         if row.get("type") == "context_edit" or (message.get("role") == "user" and
                 not message_text(message).removeprefix(RECOVER).removeprefix(PIVOT).startswith(OBJECTIVE + "\nSupervisor deadline ")):

@@ -185,6 +185,19 @@ class PersistentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"changed"):
                 ov.resume_state(self.resolved, self.root)
 
+    def test_periodic_snapshot_cannot_hide_a_changed_brief(self):
+        with patch.object(ov, "process_identity", return_value=None), patch.object(ov, "process_rows", return_value=[]), \
+                patch.object(ov.time, "time", return_value=40):
+            for change in [dict(type="context_edit", targetId="a", replacement=None),
+                           dict(message=dict(role="user", content="Stop and check with me."))]:
+                self.checkpoint("agent_running")
+                supervisor = ov.Supervisor(self.resolved, self.root, 3000)
+                supervisor.state = json.loads(supervisor.state_path.read_text())
+                self.append(*observation("partial"), change)
+                supervisor.save_snapshot()
+                with self.assertRaisesRegex(ValueError, "Brief changed"):
+                    ov.resume_state(self.resolved, self.root)
+
     def test_no_replacement_deadline_and_cancellation_is_final(self):
         args = argparse.Namespace(session_id="fixture", hours=10, interval=300, action="start")
         with patch.object(ov, "process_identity", return_value=None), patch.object(ov, "process_rows", return_value=[]), \
@@ -200,6 +213,21 @@ class PersistentTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "stop request"):
                     ov.resume_state(self.resolved, self.root)
             launch.assert_not_called()
+
+    def test_hidden_cli_arguments_require_a_project_check(self):
+        rows = [(3, 1, "pi")]
+        self.assertTrue(ov.session_in_use(self.resolved, [(3, 1, "pi --session-id fixture")]))
+        with patch.object(ov.subprocess, "run") as probe:
+            probe.return_value.stdout = probe.return_value.stderr = b""
+            probe.return_value.returncode = 0
+            self.assertTrue(ov.session_in_use(self.resolved, rows))
+            self.assertEqual(probe.call_args.args[0][-1], str(self.root))
+            probe.return_value.returncode = 1
+            self.assertFalse(ov.session_in_use(self.resolved, rows))
+            probe.return_value.stdout = b"p3\nfcwd\n"
+            self.assertTrue(ov.session_in_use(self.resolved, rows))
+            probe.side_effect = OSError()
+            self.assertTrue(ov.session_in_use(self.resolved, rows))
 
     def test_conflicting_session_writer_prevents_launch(self):
         rows = [(3,1,"pi --session " + str(self.path))]
