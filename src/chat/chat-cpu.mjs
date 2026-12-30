@@ -6,12 +6,12 @@ import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { createChat } from './chat.mjs';
-import { gate } from './power.mjs';
+import { gate } from '../power.mjs';
 
-const root = import.meta.dirname;
+const root = join(import.meta.dirname, '../..');
 let worker, current, checking=false;
 function start() {
-  const child=spawn(join(root,'venv/bin/python'),['-u',join(root,'chat_cpu.py')],
+  const child=spawn(join(root,'venv/bin/python'),['-u',join(root,'src/chat_cpu.py')],
     {cwd:root,stdio:['pipe','pipe','inherit']});
   worker=child;
   const end = () => {

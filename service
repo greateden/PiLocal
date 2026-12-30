@@ -15,7 +15,7 @@ launch_file() {
 const { writeFileSync, existsSync } = require('node:fs');
 const [root, label] = process.argv.slice(2);
 const web = label.endsWith('.web');
-const args = ['/opt/homebrew/bin/node', root + (web ? '/overnight-web.mjs' : '/controller.mjs')];
+const args = ['/opt/homebrew/bin/node', root + (web ? '/src/overnight-web.mjs' : '/src/controller.mjs')];
 const env = { PATH: process.env.PATH, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1' };
 if (web) Object.assign(env, { PI_CODING_AGENT_DIR: root + '/pi-agent',
   PI_WEB_SKIP_VERSION_CHECK: '1', PI_OFFLINE: '1',
@@ -39,8 +39,8 @@ NODE
 start_job() {
   local expected loaded
   launch_file "$1"
-  expected="$root/controller.mjs"
-  if [[ "$1" == "$web" ]]; then expected="$root/overnight-web.mjs"; fi
+  expected="$root/src/controller.mjs"
+  if [[ "$1" == "$web" ]]; then expected="$root/src/overnight-web.mjs"; fi
   if loaded=$(launchctl print "$domain/$1" 2>/dev/null); then
     # kickstart only reuses launchd's cached definition. Replace stale arguments
     # as well as stopped jobs so the Pi Web integration cannot be silently skipped.
@@ -79,7 +79,7 @@ case "${1:-}" in
     export PI_LOCAL_PROFILE=${3:-$default_profile}
     case "$PI_LOCAL_PROFILE" in standard|max|day|night|battery) ;; *) exit 2 ;; esac
     mkdir -p state/qwen/models logs
-    "$node" "$root/prepare-pi.mjs"
+    "$node" "$root/scripts/prepare-pi.mjs"
     start_job "$controller"
     start_job "$web"
     for i in {1..120}; do
@@ -119,15 +119,16 @@ case "${1:-}" in
     esac ;;
   chat)
     shift
-    exec "$node" "$root/chat.mjs" "$@" ;;
+    exec "$node" "$root/src/chat/chat.mjs" "$@" ;;
   chat-cpu)
     if [[ ! -f weights/chat-qwen35-4b/model.safetensors.index.json ]]; then
       print -u2 -r -- 'Missing local Qwen3.5-4B weights. See README.md.'
       exit 1
     fi
-    exec "$node" "$root/chat-cpu.mjs" ;;
-  papers) shift; exec python3 "$root/papers.py" "$@" ;;
-  monitor) exec "$node" "$root/monitor.mjs" ;;
+    exec "$node" "$root/src/chat/chat-cpu.mjs" ;;
+  overnight) shift; exec python3 "$root/src/overnight.py" "$@" ;;
+  papers) shift; exec python3 "$root/src/papers.py" "$@" ;;
+  monitor) exec "$node" "$root/src/monitor/monitor.mjs" ;;
   status)
     curl -fsS "$api/status" | /usr/bin/python3 -m json.tool --no-ensure-ascii
     if curl -fsS -o /dev/null "$url/"; then print -r -- "Pi Web $url"; fi
@@ -161,5 +162,5 @@ case "${1:-}" in
     "$node" -e 'const [model,prompt,budget]=process.argv.slice(1); console.log(JSON.stringify({model,messages:[{role:"user",content:prompt}],...(Number(budget)?{max_tokens:Number(budget)}:{})}))' "$role" "$prompt" "$budget" |
       curl --fail-with-body -sS -H 'Content-Type: application/json' --data-binary @- "$api/v1/chat/completions"
     print ;;
-  *) print -u2 -r -- "用法 $root/service {start [pi|chat|research] [profile]|chat [--help]|chat-cpu|profile [standard|max|day|night|battery]|status|monitor|stop|papers|ask <flash|qwen> <提示词>|load <flash|qwen>}"; exit 2 ;;
+  *) print -u2 -r -- "用法 $root/service {start [pi|chat|research] [profile]|chat [--help]|chat-cpu|profile [standard|max|day|night|battery]|status|monitor|stop|overnight|papers|ask <flash|qwen> <提示词>|load <flash|qwen>}"; exit 2 ;;
 esac

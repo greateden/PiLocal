@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import extension from "./delegation.ts";
+import extension from "../src/delegation.ts";
 
 function harness() {
   const handlers = new Map();

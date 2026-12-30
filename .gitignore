@@ -52,8 +52,4 @@ secrets.json
 /overlay/
 /provenance/
 /.vscode/
-/MEETING.txt
-/gpt.md
-/*CHECKPOINT.md
-/VALIDATION.md
-/LOCAL_CHAT.md
+/local/

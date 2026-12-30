@@ -4,18 +4,17 @@ import http from 'node:http';
 import net from 'node:net';
 import { spawn, execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { createChat } from './chat.mjs';
+import { createChat } from './chat/chat.mjs';
 
-const root = path.dirname(fileURLToPath(import.meta.url));
+const root = path.join(import.meta.dirname, '..');
 const publicPort = Number(process.env.PI_WEB_PORT || 30142);
 const internalPort = Number(process.env.PI_WEB_INTERNAL_PORT || 30146);
 const python = process.env.PYTHON || 'python3';
-const controller = path.join(root, 'overnight.py');
-const client = readFileSync(path.join(root, 'overnight.js'));
+const controller = path.join(root, 'src/overnight.py');
+const client = readFileSync(path.join(root, 'src/web/overnight.js'));
 const chat = createChat();
-const profileUI = readFileSync(path.join(root, 'profile.js'));
+const profileUI = readFileSync(path.join(root, 'src/web/profile.js'));
 async function profile(req, res) {
   const host = '127.0.0.1:' + publicPort;
   if (req.headers.host !== host || req.headers.origin && req.headers.origin !== 'http://' + host ||

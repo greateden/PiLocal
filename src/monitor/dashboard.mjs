@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { stripTerminalSequences, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui/dist/utils.js';
 
 export const webURL = 'http://127.0.0.1:30142/';
-const config = JSON.parse(readFileSync(new URL('roles.json', import.meta.url)));
+const config = JSON.parse(readFileSync(new URL('../../config/roles.json', import.meta.url)));
 const roles = ['flash', 'qwen'];
 export const names = { flash: 'Flash-Next', qwen: 'Qwen4' };
 const dash = '—';

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Readable } from 'node:stream';
-import { readRequest } from './controller.mjs';
+import { readRequest } from '../src/controller.mjs';
 
 function request(fields, headers = {}) {
   const data = Buffer.from(JSON.stringify({

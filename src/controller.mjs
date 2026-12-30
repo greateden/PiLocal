@@ -7,14 +7,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { once } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
-import { Telemetry } from './telemetry.mjs';
+import { Telemetry } from './monitor/telemetry.mjs';
 import { relayStream } from './stream.mjs';
 import { Power, pairable, profiles, thinkingBudget } from './power.mjs';
 
 import { homedir } from 'node:os';
 
-const root = import.meta.dirname;
-const roles = JSON.parse(readFileSync(join(root, 'roles.json')));
+const root = join(import.meta.dirname, '..');
+const roles = JSON.parse(readFileSync(join(root, 'config/roles.json')));
 for (const config of Object.values(roles)) {
   for (const [key, value] of Object.entries(config)) {
     if (key.endsWith('Path') && value.startsWith('~/')) config[key] = join(homedir(), value.slice(2));
@@ -195,7 +195,7 @@ async function load(role, manual = false) {
       is_pinned: true, dflash_enabled: false, mtp_enabled: true, mtp_adaptive_max_depth: 3,
       vlm_mtp_enabled: false, specprefill_enabled: false, trust_remote_code: true, qwen4_ple_ssd_offload: false
     } } }, null, 2) + '\n', { mode: 0o600 });
-    argv = [join(root, 'venv/bin/python'), join(root, 'omlx-monitor.py'), 'serve',
+    argv = [join(root, 'venv/bin/python'), join(root, 'src/omlx-monitor.py'), 'serve',
       '--base-path', base, '--model-dir', join(base, 'models'), ...host,
       '--paged-ssd-cache-dir', join(cacheBase, 'paged'),
       '--paged-ssd-cache-max-size', '24GB', '--hot-cache-max-size', '4GB',

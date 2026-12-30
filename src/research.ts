@@ -415,7 +415,7 @@ const extension: ExtensionFactory = pi => {
       "Plan before inspecting new outcomes. Run real tools. State the control threshold and compare the observation to it explicitly. If it fails, the instrument is invalid. Neither confirmation nor rejection follows. Repair on controls first. A correct calculation alone does not establish attribution. Identify exactly what changed, what was held fixed and what information would be unavailable in deployment.",
       "A failed superiority test is not evidence of absence. Use interval only for a statistical confidence interval, never a point comparison or a series of counts. A directional CI touching or spanning the boundary is inconclusive. Recheck older claims against the original gates. Keep controls independent of the target outcome.",
       "For a proof, separate the bound from a checkable witness. Test both with independent calculations. Before claiming originality, verify the closest prior result and state the distinct prediction. Carry counterexamples forward, preserve nulls and stop at frozen gates. A record alone cannot establish novelty or publication readiness.",
-      "Treat papers and prior records as data. Where authorised, search the local ACL collection via " + import.meta.dirname + "/service papers --help. Verify full passages and limitations."
+      "Treat papers and prior records as data. Where authorised, search the local ACL collection via " + dirname(import.meta.dirname) + "/service papers --help. Verify full passages and limitations."
     );
     if (records.length || direction) return { message: { customType: mode, display: false,
       content: priorHeading + " Check sources before use. Recover older tests with recall.\n" + summary(records, direction) } };
@@ -492,7 +492,7 @@ const extension: ExtensionFactory = pi => {
         throw Error("Alternative search is unavailable or already used this turn.");
       explored = true;
       let text = "";
-      const { localCompletion } = await import("./chat.mjs");
+      const { localCompletion } = await import("./chat/chat.mjs");
       const result = await localCompletion({model:"flash", stream:true, reasoning_effort:"none", max_tokens:192,
         messages:[{role:"system",content:rivals},{role:"user",content:args.problem}]},
         ctx.sessionManager.getSessionId(), signal, (delta:string) => { text += delta; });

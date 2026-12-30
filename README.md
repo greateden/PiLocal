@@ -1,145 +1,72 @@
 # PiLocal
 
-PiLocal runs local Chat and tool-enabled Pi sessions on an Apple Silicon Mac.
-The tested machine has an M5 Max and 128 GB of unified memory. Large models
-require substantial free memory and disk space.
+Run Chat or a tool-enabled Pi session on an Apple Silicon Mac. One controller
+keeps a single model resident. Flash Next IQ3_S on Splash 1.8.0 verifies
+DFlash2 proposals and reuses exact session prefixes. Delegating to the
+optional Qwen4 35B A3B backend swaps models.
 
-## How it works
+## Start
 
-- `service` starts two per-user launchd jobs. The Web proxy on loopback port
-  30142 serves Chat and Overnight controls alongside Pi Web (30146).
-- `controller.mjs` on 30143 queues work for **one resident backend**. Flash
-  Next IQ3_S on Splash 1.8.0 (30144) is the default. DFlash2 drafts tokens,
-  Flash checks them and session-scoped caches reuse prefixes. The target
-  uses BF16 KV, FP32 recurrent state and exact cached states.
-- Optional Qwen4 35B A3B on oMLX (30145) handles delegated work. Switching
-  models unloads the other backend. Keep short tasks on Flash.
-- Chat has no project tools. Pi can use tools in your project. The Research
-  extension records evidence and the Python supervisor continues a selected
-  Pi session under a deadline.
-
-## Set up
-
-Use a trusted, single-user Mac. Local ports have no account authentication.
-Keep them on loopback. Review inherited Pi extensions and providers first.
-Startup shares existing Pi sessions and credentials through links under
-`pi-agent/` and copies provider settings from `~/.pi/agent/`.
-
-Clone the project, then check these prerequisites before starting it.
+On a [configured Mac](docs/setup.md), run the following as your normal user.
 
 ```sh
-git clone https://github.com/greateden/PiLocal.git pi-local-models
-cd pi-local-models
-```
-
-1. Provide Node (tested on 26), Python 3.12, macmon, Splash, Pi and Pi Web.
-   The launcher expects Homebrew-style paths under `/opt/homebrew/bin`.
-   Tested packages were `@earendil-works/pi-coding-agent` 1.8.0 and
-   `@agegr/pi-web` 0.20.0. Use the matching Pi Web dependency tree for
-   TypeBox and Pi TUI. Check the path before creating the link below.
-2. Put your verified local Flash weights, projector and DFlash2 draft at
-   the paths in `roles.json` or edit those paths. Keep revision and
-   fingerprint in sync with the actual files. The controller uses them as
-   cache identifiers. It does not authenticate the weights. No models or
-   runtimes are bundled.
-3. Run the following as your normal user.
-
-```sh
-deps=/opt/homebrew/lib/node_modules/@agegr/pi-web/node_modules
-test -d "$deps/typebox" && test -d "$deps/@earendil-works/pi-tui" && ln -s "$deps" node_modules
-node --test *.test.mjs
-python3 -m unittest discover
 ./service start chat
-```
-
-Open the printed Chat address. Startup uses local weights offline. **Auto web
-may send keywords to public providers.** Choose Web off for private work.
-Uploaded files stay local. Treat Chat history, logs and caches as private.
-
-For optional oMLX, supply a project `venv` with oMLX 0.8.6rc1 and link
-`state/qwen/models/qwen` to the verified directory in `roles.json` before
-delegating. This backend allows model code. Use only trusted artefacts.
-Optional MLX document ranking falls back to text matching.
-
-## Choose a strategy
-
-Chat accepts `--strategy`. In Pi, use `/strategy` followed by the same name.
-Power profiles are separate.
-
-| Strategy | Where it helps | Limit |
-| --- | --- | --- |
-| `standard` | Direct answers and everyday questions | Default reference |
-| `max` | Broader source coverage and alternatives. Eligible short prompts can use two parallel sketches on Day or Max power. Pi exposes a rival proposal tool. | Sketches share a model and can agree for the wrong reason. |
-| `ultra` | Exact arithmetic, single-file table checks and independent Pi checks on complete reads | Inspect the receipt and assumptions. Correct arithmetic cannot establish causality. |
-| `persistent` | Retain goals and corrections, retry interrupted Chat offline and supervise longer Pi tasks | Chat retries from saved evidence. Only the Pi supervisor runs tools autonomously. |
-
-```sh
 ./service chat --search off 'Explain prefix reuse.'
-./service chat --strategy max --search off 'Propose alternative explanations for a sensor drift.'
-./service chat --strategy ultra --search off '47 crates of 319, less 83. How many remain? Integer only.'
-./service chat --strategy ultra --file rows.csv 'Check the paired mean and counterexamples.'
-./service chat --strategy persistent --id "$ID" --resume
-./service status
+./service chat --strategy ultra --file results.csv 'Check the paired mean.'
+./service profile
 ./service monitor
+./service stop
 ```
 
-Use the Chat UUID printed by the CLI for `--id`. Resume applies to the last
-unfinished Persistent answer. An explicit `--effort none` selects direct
-generation. Ultra recognises columns `id,before,after` or `id,split` in one
-CSV or TSV. Its receipt covers all rows even when Chat sees only excerpts.
-For short JSON count requests with a complete reconstruction, Auto can skip
-hidden reasoning. Choose explicit effort for conditional analysis. For
-literal arithmetic in a new chat, Ultra uses exact rational operations.
-Word problems retain model reasoning.
+**Auto web can send search terms to public providers.** Use Web off for
+private questions. Uploaded files stay local. Chat has no project tools.
+Pi inherits your extensions, providers and project permissions.
 
-## Power and Overnight
+## Strategies
 
-`./service start chat` selects Battery (25% duty target). For AC use
-`./service start research` for Night (50%) or `./service profile day` (80%).
-macOS manages the fans on every profile. Standard power
-has no duty gate. Admission waits cannot cap an in-flight request's heat.
-Use `./service profile` to check source and macOS energy mode separately.
-Prefer one stream on battery and in Low Power Mode.
+Select a Chat strategy with `--strategy` or use `/strategy` in Pi.
 
-In Pi Web select a local session, run `/strategy persistent`, optionally
-`/research on`, then give the objective, permitted actions and stop rules.
-Use the Overnight panel or the Pi **session** ID, distinct from a Chat UUID.
+| Strategy | Behaviour |
+| --- | --- |
+| Standard | One answer stream for everyday work |
+| Max | Broader evidence and two short parallel sketches when eligible |
+| Ultra | Exact literal arithmetic, table checks and independent checks on complete reads in Pi |
+| Persistent | Retain corrections and resume unfinished work under the original deadline |
+
+Manual effort overrides automatic selection. Word problems retain planning.
+A numerical check alone cannot establish causality. For an interrupted
+Persistent Chat use `./service chat --id "$ID" --resume` with the Chat UUID.
+
+## Longer work
+
+Run `./service start research`. In Pi Web select a disposable or authorised
+project, set `/strategy persistent` and optionally `/research on`. State the
+objective, permissions and stopping rules. Use the Overnight panel or the Pi
+session ID, which differs from a Chat UUID.
 
 ```sh
-python3 overnight.py start --session-id "$ID" --hours 4
-python3 overnight.py status --session-id "$ID"
-python3 overnight.py pause --session-id "$ID"
-python3 overnight.py resume --session-id "$ID"
-python3 overnight.py stop --session-id "$ID"
+./service overnight start --session-id "$ID" --hours 4
+./service overnight status --session-id "$ID"
+./service overnight pause --session-id "$ID"
+./service overnight resume --session-id "$ID"
+./service overnight stop --session-id "$ID"
 ```
 
-Pause takes effect at a turn boundary. Resume is explicit, checks the
-checkpoint and keeps the original deadline. Stop is terminal. Check status
-before editing the same session or stopping services. Never assume a tool
-completed just because its process ended.
+Pause waits for a turn boundary. Resume checks the checkpoint and keeps
+the deadline. Stop is terminal. Check status before editing a session or
+stopping services. A Pi CLI that hides its session arguments can block
+recovery in the same project.
 
-## Evidence and rollback
+## Power and maintenance
 
-Two short streams on one warm Flash instance produced 320 tokens in
-2.13 s batched versus 3.00 s serially (mean of two runs each). Each stream
-slowed down. This backend throughput test says nothing about answer quality.
-A warm AC High Power trial returned the same correct arithmetic result
-in 0.14 s using the CPU versus 4.75 s with Standard. A creative comparison
-took 5.85 s with Max versus 4.07 s with Standard. The Max test assumed that changing outlets changes circuits.
+macOS controls the fans. PiLocal profiles control admission. Chat starts on
+Battery (25% duty target), Research on Night (50%). On AC use
+`./service profile day` for 80% or `./service profile max` for full duty
+with admission checks. Check the actual macOS mode with `./service profile`.
+A duty target cannot limit heat during a long request.
 
-On two new synthetic CSVs, Ultra correctly counted repeated observations
-and split overlap in 2.14 s and 1.75 s. Standard hit the energy guard on
-the first and missed 12 shared IDs on the second. Both used a warm Day
-controller on AC High Power with the same 9 s and 700 J request guards.
-System sampling can overshoot. These examples do not establish a general
-reasoning gain.
-
-See [operating checks](PRODUCTION_RELIABILITY.md) and [monitor keys](MONITOR.md).
-
-To roll back, finish or stop supervised work, run `./service stop` and keep
-your original checkout, private state and weights intact. Create a separate
-worktree for the previous baseline and review its older configuration before use.
-
-```sh
-git worktree add --detach ../pilocal-previous 0f3097e9
-```
+Find the controller and Pi extensions in `src/`, Chat handlers in `src/chat/`,
+browser assets in `src/web/` and model settings in `config/`. Run
+`node --test tests/*.test.mjs` and `python3 -m unittest discover` from the root.
+See [setup and recovery](docs/setup.md), [operating checks](docs/PRODUCTION_RELIABILITY.md)
+and [monitor controls](docs/MONITOR.md).

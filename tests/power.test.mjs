@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { pairable, energyMode, powerSource, gate, Power } from './power.mjs';
+import { pairable, energyMode, powerSource, gate, Power } from '../src/power.mjs';
 
 const normal = { memory: { pressure_level: 0 }, fans: [{ rpm: 0 }], battery_percent: 60,
   battery_plugged: true, temp: { cpu_temp_avg: 58, gpu_temp_avg: 49 } };

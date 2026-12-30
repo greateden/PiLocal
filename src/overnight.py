@@ -21,7 +21,7 @@ from http.client import HTTPException
 from urllib.parse import quote
 from urllib.request import urlopen
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 PI_AGENT = Path(os.environ.get("PI_CODING_AGENT_DIR", ROOT / "pi-agent")).resolve()
 STATE_DIR = ROOT / "state/overnight"
 DEFAULT_HOURS = 10.0

@@ -4,9 +4,9 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { gate } from './power.mjs';
+import { gate } from '../power.mjs';
 
-const root=import.meta.dirname;
+const root=join(import.meta.dirname, '../..');
 const run=promisify(execFile);
 const invalid=message=>{throw Object.assign(Error(message),{status:400});};
 const sensitive=/[\n\r@\\/=`{}<>]|\b(?:private|confidential|internal|password|pwd|token|secret|api[ _-]?key|bearer|username|email|phone|address|patient|passport|iban|account|my|mine|mein(?:e[mnrs]?)?|privat|vertraulich|mon|mes|confidentiel|localhost|intranet)\b|我[的家]|隱私|隐私|密碼|密码|私密|機密|机密|帳號|账号|\d(?:[- .()]?\d){6}|[\w-]{28,}|\b(?:\d{1,3}\.){3}\d{1,3}\b/iu;
@@ -138,7 +138,7 @@ export async function localEvidence(documents,question,signal,cpu,audit=false,di
     const device=tryRank ? await deviceForRanking(signal).catch(()=>null) : null;
     signal.throwIfAborted();
     return await new Promise((resolve,reject)=>{
-      const proc=execFile(device ? join(root,'venv/bin/python') : 'python3',[join(root,'chat_rank.py')],
+      const proc=execFile(device ? join(root,'venv/bin/python') : 'python3',[join(root,'src/chat_rank.py')],
         {signal,timeout:25000,maxBuffer:64000,env:{...process.env,HF_HUB_OFFLINE:'1',TRANSFORMERS_OFFLINE:'1',HF_HUB_DISABLE_TELEMETRY:'1'}},
         (err,out)=>{
           try { if (!err) return resolve(JSON.parse(out)); } catch {}

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { relayStream } from './stream.mjs';
+import { relayStream } from '../src/stream.mjs';
 
 const frame = value => 'data: ' + JSON.stringify(value) + '\n\n';
 const token = frame({id:'a',choices:[{delta:{content:'Rumantsch grischun · 語'}}]});

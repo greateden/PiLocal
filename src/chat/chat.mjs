@@ -1,13 +1,13 @@
 // No Pi session, project tools or implicit filesystem access.
-import { strategies, explore, sketches, arithmetic, literal } from './strategies.mjs';
+import { strategies, explore, sketches, arithmetic, literal } from '../strategies.mjs';
 import { localEvidence, retrieve } from './chat-search.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { statSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { execFile } from 'node:child_process';
-import { relayStream } from './stream.mjs';
+import { relayStream } from '../stream.mjs';
 
-const root = import.meta.dirname;
+const root = join(import.meta.dirname, '../..');
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const levels = { none:2048, low:4096, medium:8192, high:16384, xhigh:16384 };
 const size = s => Buffer.byteLength(s,'utf8');
@@ -127,7 +127,7 @@ export function context(turns, question, sources, budget=96000, coverageWarning=
 
 export function webEvidence(query, question, signal) {
   return new Promise((resolve,reject)=>{
-    const proc = execFile(process.env.PYTHON || 'python3',[join(root,'chat_web.py')],
+    const proc = execFile(process.env.PYTHON || 'python3',[join(root,'src/chat_web.py')],
       {timeout:15000,signal,maxBuffer:192*1024},(error,stdout)=>{
         if (error) return reject(Object.assign(Error('No readable web evidence. Try a public HTTPS page or clear Web to answer offline.'),{status:422}));
         try { resolve(JSON.parse(stdout)); } catch { reject(Error('Invalid web evidence.')); }
@@ -207,7 +207,7 @@ export function createChat({dir=join(root,'state','chat'),complete=localCompleti
       if (assets.has(route)) {
         const [file,type] = assets.get(route);
         res.setHeader('content-type',type+'; charset=utf-8');
-        res.end(readFileSync(join(root,file)));
+        res.end(readFileSync(join(root,'src/web',file)));
         return true;
       }
       mkdirSync(dir,{recursive:true,mode:0o700});

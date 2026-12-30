@@ -1,6 +1,6 @@
 """Read-only independent checks on supplied evidence. No study imports or generated code.
 
-CLI: python3 -I claim_check.py '{"kind":"paired","unit":"id","x":"a","y":"b","metric":"mean","expected":"1"}' rows.csv
+CLI: python3 -I src/claim_check.py '{"kind":"paired","unit":"id","x":"a","y":"b","metric":"mean","expected":"1"}' rows.csv
 Pi passes the same request and a complete prior read on stdin. All values are exact.
 """
 from collections import Counter, defaultdict

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { attempt, cases, checkPatch, compare, grade, idle, order, traceCalls } from './frontier-eval.mjs';
+import { attempt, cases, checkPatch, compare, grade, idle, order, traceCalls } from '../benchmarks/frontier-eval.mjs';
 
 const seed = 'a'.repeat(32);
 const suite = cases(seed);

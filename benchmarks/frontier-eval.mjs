@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { createChat, localCompletion } from './chat.mjs';
+import { createChat, localCompletion } from '../src/chat/chat.mjs';
 
 // The model can select operators, never supply executable code. Compare its
 // patch with a linear oracle on every small sorted array over three values.
@@ -223,7 +223,7 @@ async function snapshot(pid, mode) {
     return response.json();
   };
   const [status, web, monitor] = await Promise.all(['30143/status', '30142/api/agent/running', '30143/monitor'].map(get));
-  const runs = JSON.parse(execFileSync('python3', [join(import.meta.dirname, 'overnight.py'), 'status', '--json'], { timeout: 5000 }));
+  const runs = JSON.parse(execFileSync('python3', [join(import.meta.dirname, '../src/overnight.py'), 'status', '--json'], { timeout: 5000 }));
   idle(status, web, runs, pid, mode);
   const { revision, backendVersion, artifactFingerprint } = status.roles.flash;
   return { pid: status.pid, revision, backendVersion, artifactFingerprint, power: status.power,
@@ -259,7 +259,7 @@ export async function compare(seed, save, execute) {
 }
 
 async function run(seed, mode, budget) {
-  const base = join(import.meta.dirname, 'output');
+  const base = join(import.meta.dirname, '../output');
   mkdirSync(base, { recursive: true, mode: 0o700 });
   const dir = mkdtempSync(join(base, 'frontier-'));
   console.log(dir);
@@ -312,6 +312,6 @@ if (process.argv[1] === import.meta.filename) {
   const budget = values.matched === undefined ? undefined : Number(values.matched);
   if (!values.ac || !/^[a-f0-9]{32}$/.test(seed) || positionals.length > 1 ||
       (budget !== undefined && (!Number.isSafeInteger(budget) || budget < 1 || budget > 16384)))
-    throw Error('Usage: node frontier-eval.mjs --ac [--day] [--matched tokens] [32-lowercase-hex-seed]');
+    throw Error('Usage: node benchmarks/frontier-eval.mjs --ac [--day] [--matched tokens] [32-lowercase-hex-seed]');
   await run(seed, values.day ? 'day' : 'night', budget);
 }

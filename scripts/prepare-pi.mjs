@@ -1,12 +1,12 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, unlinkSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-const root = import.meta.dirname;
+const root = join(import.meta.dirname, '..');
 const source = join(homedir(), '.pi/agent');
 const agent = join(root, 'pi-agent');
 const extensions = join(agent, 'extensions');
-const { flash, qwen } = JSON.parse(readFileSync(join(root, 'roles.json')));
+const { flash, qwen } = JSON.parse(readFileSync(join(root, 'config/roles.json')));
 mkdirSync(extensions, { recursive: true, mode: 0o700 });
 for (const name of ['auth.json', 'models-store.json', 'sessions', 'bin', 'trust.json',
   'skills', 'prompts', 'themes', 'AGENTS.md', 'packages', 'plugins']) {
@@ -19,10 +19,15 @@ for (const name of existsSync(shared) ? readdirSync(shared) : []) {
   const destination = join(extensions, name);
   if (!existsSync(destination)) symlinkSync(join(source, 'extensions', name), destination);
 }
-const extension = join(extensions, 'local-qwen-delegation.ts');
-if (!existsSync(extension)) symlinkSync(join(root, 'delegation.ts'), extension);
-const research = join(extensions, 'local-research.ts');
-if (!existsSync(research)) symlinkSync(join(root, 'research.ts'), research);
+for (const name of ['delegation.ts', 'research.ts']) {
+  const link = join(extensions, 'local-' + (name === 'delegation.ts' ? 'qwen-' : '') + name);
+  if (existsSync(link)) continue;
+  // Migrate only a broken link made by the previous layout.
+  try {
+    if (readlinkSync(link) === join(root, name)) unlinkSync(link);
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  symlinkSync(join(root, 'src', name), link);
+}
 function config(name) {
   const path = join(source, name);
   return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};

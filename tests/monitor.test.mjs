@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { History, RateWindow, Telemetry } from './telemetry.mjs';
+import { History, RateWindow, Telemetry } from '../src/monitor/telemetry.mjs';
 import { visibleWidth, stripTerminalSequences } from '@earendil-works/pi-tui/dist/utils.js';
-import { layout } from './dashboard.mjs';
-import { changedLines, dispatchKey, render } from './monitor.mjs';
+import { layout } from '../src/monitor/dashboard.mjs';
+import { changedLines, dispatchKey, render } from '../src/monitor/monitor.mjs';
 
 test('rates count accepted deltas over elapsed time and drop stale baselines', () => {
   const window = new RateWindow();

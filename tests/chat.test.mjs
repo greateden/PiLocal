@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { citationCheck, context, createChat, effort, preciseAnswer } from './chat.mjs';
+import { citationCheck, context, createChat, effort, preciseAnswer } from '../src/chat/chat.mjs';
 
 test('routing is offline, override wins and short hard questions get compute',()=>{
   assert.equal(effort('Hallo!'),'none');
@@ -260,7 +260,7 @@ test('default Auto web uses only public keywords, preserves a valid first query 
 });
 
 test('a failed primary query and an invalid alternate cannot leak arbitrary URLs', async()=>{
-  const {queries}=await import('./chat-search.mjs');
+  const {queries}=await import('../src/chat/chat-search.mjs');
   assert.deepEqual(queries('SEARCH Monday hours\nSEARCH site:museum.example opening hours'),['Monday hours','museum.example opening hours']);
   assert.deepEqual(queries('SEARCH my phone number\nSEARCH https://untrusted.example/path'),[]);
   assert.deepEqual(queries('LOCAL'),[]);

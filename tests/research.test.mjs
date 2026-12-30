@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import research from './research.ts';
-import { gate, Power, thinkingBudget } from './power.mjs';
+import research from '../src/research.ts';
+import { gate, Power, thinkingBudget } from '../src/power.mjs';
 
 function fixture() {
   let command, strategy, check, tool, before, context, toolCall, compact, active = ['read'];

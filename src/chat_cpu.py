@@ -9,7 +9,7 @@ import mlx.core as mx
 mx.set_default_device(mx.cpu)
 from mlx_lm import load, stream_generate
 
-MODEL = Path(__file__).resolve().parent / 'weights/chat-qwen35-4b'
+MODEL = Path(__file__).resolve().parents[1] / 'weights/chat-qwen35-4b'
 
 
 class Engine:
