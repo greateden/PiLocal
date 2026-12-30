@@ -366,7 +366,7 @@ test('Ultra sends an independent whole-table result before the model finishes',a
   } finally { release(); }
 });
 
-test('only an observed whole-table summary can shortcut simple structured counts', async t=>{
+test('table reconstruction preserves planning for counts and filters', async t=>{
   const seen=[];
   const {post}=await fixture(t,{complete:async (body,id,signal,emit)=>{
     seen.push(body.reasoning_effort);
@@ -378,5 +378,5 @@ test('only an observed whole-table summary can shortcut simple structured counts
     {question:'Count the subset where id is b. JSON only.'},
     {documents:[{name:'fold.csv',text:'id,split\na,T\nb,T'}]}])
     await finalTurn(post({...input,...extra}));
-  assert.deepEqual(seen,['none','high','medium','medium','medium','medium']);
+  assert.deepEqual(seen,['medium','high','medium','medium','medium','medium']);
 });

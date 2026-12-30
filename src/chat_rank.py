@@ -125,6 +125,8 @@ def rank(question, docs, device, diverse=False):
             warning = 'Semantic ranking unavailable. Check the selected passages.'
     if method == 'keyword' and not scores[order[0]]:
         warning = 'No matching terms. Only the opening passages are shown.'
+    if len(parts) > 3:
+        warning = (warning + ' ' if warning else '') + 'Only selected passages are shown. Do not infer totals or absence from excerpts.'
     sources = []
     for i in order[:3]:
         name, line, passage = parts[i]
@@ -134,17 +136,49 @@ def rank(question, docs, device, diverse=False):
     return dict(provider='Local · '+method, sources=sources, coverageWarning=warning)
 
 
-def table_check(text):
-    """Recognise only explicit column conventions. Never infer an ID or a filter."""
-    from claim_check import check
-    names = text.splitlines()[0].replace("\t", ",").split(",")
-    if {"id", "before", "after"} <= set(names):
-        request = dict(kind="paired", unit="id", x="before", y="after")
-    elif {"id", "split"} <= set(names):
-        request = dict(kind="overlap", unit="id", x="split")
-    else:
+def table_check(text, question=''):
+    """Offer labelled measurements. Do not decide which population the user meant."""
+    from claim_check import check, field, table
+    import csv
+    if not text.strip() or text.lstrip().startswith(("[", "{")):
         return None
-    return check(request, text)
+    try:
+        rows = table(text, {})
+        names = list(rows[0])
+        if any(len(name) > 80 for name in names):
+            return None
+        if {"id", "before", "after"} <= set(names):
+            return check(dict(kind="paired", unit="id", x="before", y="after"), text)
+        if len(names) != 2:
+            if {"id", "split"} <= set(names):
+                return check(dict(kind="overlap", unit="id", x="split"), text)
+            return None
+        # Profile both directions. A column's position does not identify its role.
+        values = [(field(row, names[0]), field(row, names[1])) for row in rows]
+    except (ValueError, LookupError, TypeError, csv.Error, RecursionError):
+        return None
+
+    def counts(pairs):
+        left, right = {}, {}
+        for a, b in pairs:
+            left.setdefault(a, set()).add(b)
+            right.setdefault(b, set()).add(a)
+        return dict(rows=len(pairs), distinct=[len(left), len(right)],
+                    with_multiple_partners=[sum(len(v) > 1 for v in d.values()) for d in (left, right)])
+
+    # Materialise a small set of possible boundaries, never guess an operator.
+    observed = {'all': counts(values)}
+    limits = set(re.findall(r'(?<![\d.])[+-]?[0-9]{1,16}(?!\d|\.\d)', question))
+    if len(limits) <= 2:
+        for i in range(2):
+            if not all(re.fullmatch(r'[+-]?[0-9]{1,16}', pair[i]) for pair in values):
+                continue
+            for limit in sorted(limits):
+                for op, compare in [('<', int.__lt__), ('<=', int.__le__), ('>', int.__gt__), ('>=', int.__ge__)]:
+                    observed[f'column {i+1} {op} {limit}'] = counts(
+                        [pair for pair in values if compare(int(pair[i]), int(limit))])
+    return dict(columns=names, observed=observed, input_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                scope='Counts in column order. Each with_multiple_partners count is the number of distinct values in that column linked to more than one distinct value in the other. Filters apply before grouping. Values are grouped as text.')
 
 
 if __name__ == '__main__':
@@ -154,5 +188,8 @@ if __name__ == '__main__':
     docs = data['documents']
     result = rank(data['question'], docs, data['device'], data.get('diverse'))
     if data.get('audit') and len(docs) == 1:
-        result['audit'] = table_check(docs[0]['text'])
+        text = docs[0]['text']
+        result['audit'] = table_check(text, data['question'])
+        if not result['audit'] and docs[0]['name'].lower().endswith(('.csv', '.tsv')):
+            result['coverageWarning'] = (result.get('coverageWarning') or '') + ' No complete measurement. Check for missing or malformed fields. State the limitation if the population or statistic is uncertain.'
     print(json.dumps(result, ensure_ascii=False))

@@ -262,3 +262,29 @@ class ProfileEvidence(unittest.TestCase):
         self.assertEqual(check('ceil(41/3)+floor(19/2)'), {'exact': '23'})
         for text in ('floor(2,3)', 'floor(x)', 'ceil(2).real', 'x()', '0/0', '2**99', '4//3', '9'*400+'+1', '0.3+inf', '__import__("os")'):
             self.assertIsNone(check(text))
+
+class TableCoverage(unittest.TestCase):
+    def test_scope_and_order(self):
+        import chat_rank
+        base = [f'{i},fold{i%3}' for i in range(398)]
+        extra = [f'{i},fold{(i+1)%3}' for i in range(80, 92)]
+        for rows in (base + extra, extra + base):
+            text = '編號,分組\n' + '\n'.join(rows)
+            result = chat_rank.table_check(text, '編號小於85或小於80')['observed']
+            self.assertEqual(result['all']['distinct'], [398, 3])
+            self.assertEqual(result['all']['with_multiple_partners'], [12, 3])
+            for n, count in [(80, 0), (85, 5)]:
+                subset = result[f'column 1 < {n}']
+                self.assertEqual(subset['rows'], n + count)
+                self.assertEqual(subset['with_multiple_partners'][0], count)
+        twin = '編號,分組\n' + '\n'.join(base + base[80:92])
+        self.assertEqual(chat_rank.table_check(twin)['observed']['all']['with_multiple_partners'][0], 0)
+
+    def test_reversed_columns_repeats_and_missing_values(self):
+        import chat_rank
+        t = 'group\tcode\nA\t1\nA\t1\nB\t1\nB\t2'
+        observed = chat_rank.table_check(t, 'code >= 2')['observed']
+        self.assertEqual(observed['column 2 >= 2']['distinct'], [1, 1])
+        self.assertEqual(observed['all']['with_multiple_partners'], [1, 1])
+        for suffix in ['\nC\t', '\nC', '\nC\t 1']:
+            self.assertIsNone(chat_rank.table_check(t + suffix))

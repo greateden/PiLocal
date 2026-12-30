@@ -117,6 +117,7 @@ case "${1:-}" in
       '') curl -fsS "$api/status" | "$node" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0)).power)' ;;
       *) print -u2 -r -- 'Use service profile [standard|max|day|night|battery].'; exit 2 ;;
     esac ;;
+  fast) shift; export PILOCAL_CALLER="$OLDPWD"; exec python3 -B -s "$root/src/fast.py" "$@" ;;
   chat)
     shift
     exec "$node" "$root/src/chat/chat.mjs" "$@" ;;
@@ -162,5 +163,5 @@ case "${1:-}" in
     "$node" -e 'const [model,prompt,budget]=process.argv.slice(1); console.log(JSON.stringify({model,messages:[{role:"user",content:prompt}],...(Number(budget)?{max_tokens:Number(budget)}:{})}))' "$role" "$prompt" "$budget" |
       curl --fail-with-body -sS -H 'Content-Type: application/json' --data-binary @- "$api/v1/chat/completions"
     print ;;
-  *) print -u2 -r -- "用法 $root/service {start [pi|chat|research] [profile]|chat [--help]|chat-cpu|profile [standard|max|day|night|battery]|status|monitor|stop|overnight|papers|ask <flash|qwen> <提示词>|load <flash|qwen>}"; exit 2 ;;
+  *) print -u2 -r -- "用法 $root/service {start [pi|chat|research] [profile]|chat [--help]|fast [--help]|chat-cpu|profile [standard|max|day|night|battery]|status|monitor|stop|overnight|papers|ask <flash|qwen> <提示词>|load <flash|qwen>}"; exit 2 ;;
 esac

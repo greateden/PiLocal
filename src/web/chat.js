@@ -56,7 +56,7 @@ function showChecks(el,turn) {
   }
   if (turn.audit) {
     const details=make('details');
-    details.append(make('summary','Whole table · CPU check · all rows'),make('pre',JSON.stringify(turn.audit,null,2)));
+    details.append(make('summary','Table measurements · check scope'),make('pre',JSON.stringify(turn.audit,null,2)));
     el.append(details);
   }
 }

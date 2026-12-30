@@ -162,6 +162,9 @@ test('CPU answer and table receipt use the same Chat protocol as paired generati
   const checked=await attempt(table,'ultra',async (body,id,signal,emit)=>{
     emit('fixture');return {finish:'stop'};
   },sig);
-  const {units,overlap}=checked.audit.observed;
-  assert.equal(table.check({units:Number(units),overlap:Number(overlap)}),true);
+  assert.deepEqual(checked.audit.columns, ['id', 'split']);
+  const {distinct, with_multiple_partners: multiple} = checked.audit.observed.all;
+  // With exactly two splits, an ID with multiple partners occurs in both.
+  assert.equal(distinct[1], 2);
+  assert.equal(table.check({units: distinct[0], overlap: multiple[0]}), true);
 });
