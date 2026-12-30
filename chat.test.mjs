@@ -365,3 +365,18 @@ test('Ultra sends an independent whole-table result before the model finishes',a
     while (!(await reader.read()).done) {}
   } finally { release(); }
 });
+
+test('only an observed whole-table summary can shortcut simple structured counts', async t=>{
+  const seen=[];
+  const {post}=await fixture(t,{complete:async (body,id,signal,emit)=>{
+    seen.push(body.reasoning_effort);
+    emit('{"units":2,"overlap":1}');return {finish:'stop'};
+  }});
+  const question='How many units and overlaps? Give JSON only.';
+  const input={revision:0,question,strategy:'ultra',documents:[{name:'fold.csv',text:'id,split\na,T\nb,T\nb,V'}]};
+  for (const extra of [{},{effort:'high'},{strategy:'standard'},{question:question+' Explain why.'},
+    {question:'Count the subset where id is b. JSON only.'},
+    {documents:[{name:'fold.csv',text:'id,split\na,T\nb,T'}]}])
+    await finalTurn(post({...input,...extra}));
+  assert.deepEqual(seen,['none','high','medium','medium','medium','medium']);
+});

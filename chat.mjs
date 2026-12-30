@@ -294,6 +294,12 @@ export function createChat({dir=join(root,'state','chat'),complete=localCompleti
       const directCalendar=result.provider==='UZH calendar' && effort(question,'auto',false,doc.turns)==='none';
       let level=auto && (cpu || directCalendar) ? 'none' : effort(question,input.effort,web,doc.turns);
       if (result.audit) steps.push(result.audit.observed?'CPU reconstruction':'Check unresolved');
+      // For a short, structured request over a reconstructed table, let
+      // Flash select the relevant fields. Keep manual and high effort intact.
+      if (auto && ultra && result.audit?.observed && level==='medium' && question.length<300 &&
+          /\bjson\b/i.test(question) && /\b(?:count|how many|number|integers?)\b/i.test(question) &&
+          !/\b(?:where|subset|except|exclud\w*|filter\w*|estimate|predict|explain|why|if)\b/i.test(question))
+        level='none';
       // Let CPU checks run alongside generation. Only an entire expression
       // can replace a model call. A ratio is a cross-check, never a premise.
       const check=ultra && !web && !result.audit && !doc.turns.length
