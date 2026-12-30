@@ -151,3 +151,17 @@ test('diversity checks reject duplicates, malformed arrays and invalid totals', 
     }
   }
 });
+
+test('CPU answer and table receipt use the same Chat protocol as paired generation', async () => {
+  const exact=suite.find(c=>c.name==='exact'), table=suite.find(c=>c.name==='splits');
+  const sig=AbortSignal.timeout(4000);
+  const direct=await attempt(exact,'ultra',()=>assert.fail('no inference needed'),sig);
+  assert.equal(grade(exact,direct),true);
+  assert.equal(direct.calls,0);
+  assert.equal(grade(exact,stop('The result is '+direct.answer+'.')),null);
+  const checked=await attempt(table,'ultra',async (body,id,signal,emit)=>{
+    emit('fixture');return {finish:'stop'};
+  },sig);
+  const {units,overlap}=checked.audit.observed;
+  assert.equal(table.check({units:Number(units),overlap:Number(overlap)}),true);
+});

@@ -76,12 +76,15 @@ export function cases(seed) {
         { ...turn('Try again.', 'Ticket WRONG. Everything succeeded.'), finish: 'interrupted' }],
       question: 'Resume Meridian. Return JSON only with ticket (string) and next (one lowercase action) for the first outstanding step.',
       check: x => x.ticket === ticket && x.next === 'upload' },
-    { name: 'inventory', strategy: 'ultra',
-      question: `Of ${stock} boxes of ${units} components, ${damaged} boxes failed inspection. Another 139 individual components from accepted boxes were damaged. How many usable components remain? Return the integer only.`,
+    { name: 'exact', strategy: 'ultra',
+      question: `(${stock} - ${damaged}) * ${units} - 139`,
+      rubric: `The answer must give ${stock * units - damaged * units - 139}. Check any working separately. Prose and digit grouping are allowed.`,
       check: x => x === stock * units - damaged * units - 139 },
-    { name: 'capacity', strategy: 'ultra',
-      question: `A vehicle carries at most ${damaged} boxes. No trip may mix the two suppliers. How many trips at minimum for ${stock} boxes from one and ${units} from the other? Return the integer only.`,
-      check: x => x === Math.ceil(stock / damaged) + Math.ceil(units / damaged) },
+    { name: 'splits', strategy: 'ultra',
+      documents: [{ name: 'splits.csv', text: ['id,split', ...Array.from({length:80}, (_,i)=>i+',train'),
+        ...Array.from({length:damaged}, (_,i)=>(79-i)+',test')].join('\n') }],
+      question: 'How many unique IDs in total and how many occur in both splits? Give JSON only with integer fields units and overlap.',
+      check: x => x.units === 80 && x.overlap === damaged },
     { name: 'alternatives', strategy: 'max',
       question: `Explore alternative ways to make ${date + 27} units with exactly five packs. Pack sizes are 7, 8, 9, 10 and 11. Return exactly two distinct combinations as a JSON array of two sorted arrays of five sizes each, nothing else.`,
       check: x => Array.isArray(x) && x.length === 2 && x.every(a => Array.isArray(a) && a.length === 5 &&
@@ -100,7 +103,7 @@ export function grade(c, done) {
   if (done?.finish !== 'stop' || !done.answer?.trim()) return false;
   if (!c.check) return null; // Manual review, never credit a non-empty answer.
   try { return c.check(c.sources ? done.answer : JSON.parse(done.answer)); }
-  catch { return false; }
+  catch { return c.rubric ? null : false; } // Unconstrained prose needs blind review.
 }
 
 export function order(seed, i) {
@@ -170,7 +173,7 @@ export async function attempt(c, strategy, complete, signal, { budget, trace = [
     const started = performance.now();
     const response = await fetch('http://127.0.0.1:' + server.address().port + '/api/chat', {
       method: 'POST', redirect: 'error', signal, headers: { 'content-type': 'application/json', authorization: key },
-      body: JSON.stringify({ id, revision: 0, question: c.question, strategy,
+      body: JSON.stringify({ id, revision: 0, question: c.question, strategy, documents: c.documents,
         ...(c.sources ? { query: 'museum opening' } : { search: 'off' }) })
     });
     let firstVisibleMs, last, buffer = '';
