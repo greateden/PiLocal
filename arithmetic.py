@@ -2,6 +2,7 @@
 import ast
 from fractions import Fraction
 import json
+import math
 import operator
 import re
 import sys
@@ -18,6 +19,10 @@ def expression(text):
             return -x if isinstance(node.op, ast.USub) else x
         if isinstance(node, ast.BinOp) and type(node.op) in OPS:
             return OPS[type(node.op)](value(node.left), value(node.right))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ('ceil', 'floor') and len(node.args) == 1 and not node.keywords):
+            rounded = math.ceil if node.func.id == 'ceil' else math.floor
+            return Fraction(rounded(value(node.args[0])))
         raise ValueError
 
     return value(ast.parse(text, mode='eval').body)
@@ -25,7 +30,7 @@ def expression(text):
 
 def check(question):
     text = question.strip().removesuffix('?').strip().translate(str.maketrans('×÷−', '*/-'))
-    if len(text) <= 200 and re.fullmatch(r'[0-9 +*/().-]+', text) and re.search(r'[+*/-]', text):
+    if len(text) <= 200 and re.fullmatch(r'(?:[0-9 +*/().-]|ceil|floor)+', text) and re.search(r'[+*/-]|ceil|floor', text):
         try:
             return dict(exact=str(expression(text)))
         except (ValueError, ArithmeticError, SyntaxError, RecursionError):

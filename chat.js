@@ -48,6 +48,18 @@ function link(source,text) {
   a.rel='noopener noreferrer';
   return a;
 }
+function showChecks(el,turn) {
+  if (turn.arithmetic) {
+    const details=make('details');
+    details.append(make('summary','CPU arithmetic · check assumptions'),make('pre',JSON.stringify(turn.arithmetic,null,2)));
+    el.append(details);
+  }
+  if (turn.audit) {
+    const details=make('details');
+    details.append(make('summary','Whole table · CPU check · all rows'),make('pre',JSON.stringify(turn.audit,null,2)));
+    el.append(details);
+  }
+}
 function format(el,turn) {
   // No model-controlled HTML, auto-links, network images or speculative citations.
   el.replaceChildren();
@@ -89,17 +101,7 @@ function format(el,turn) {
       } else inline(el,lines[n]+(n+1<lines.length?'\n':''));
     }
   }
-  if (turn.checkWarning) el.append(make('p',turn.checkWarning,'warning'));
-  if (turn.arithmetic) {
-    const details=make('details');
-    details.append(make('summary','CPU arithmetic · check assumptions'),make('pre',JSON.stringify(turn.arithmetic,null,2)));
-    el.append(details);
-  }
-  if (turn.audit) {
-    const details=make('details');
-    details.append(make('summary','Whole table · CPU check · all rows'),make('pre',JSON.stringify(turn.audit,null,2)));
-    el.append(details);
-  }
+  showChecks(el,turn);
   if (turn.notice) el.append(make('p',turn.notice,'warning'));
   if (turn.searches?.length) el.append(make('small','Searched · '+turn.searches.join(' → '),'trace'));
   if (turn.sources.length) {
@@ -120,7 +122,7 @@ function append(turn,i,streaming=false) {
   $('empty').hidden=true;
   const answer=make('div',null,'answer');
   $('messages').append(make('div',turn.question,'question'),answer);
-  if (streaming) return answer;
+  if (streaming) { showChecks(answer,turn); return answer; }
   format(answer,turn);
   const meta=[turn.model,turn.level==='none'?'instant':turn.level];
   if (turn.strategy && turn.strategy!=='standard') meta.push(turn.strategy+' · '+turn.steps.join(' → '));

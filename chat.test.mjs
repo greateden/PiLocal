@@ -277,7 +277,7 @@ test('Ultra uses bounded exact arithmetic and never lets a critic rewrite a comp
   const seen=[];
   const {post}=await fixture(t,{complete:async (body,id,signal,emit)=>{
     seen.push(body);
-    emit(seen.length===1?'(419-3)*37':'No causal conclusion.');
+    emit(seen.length===1?'15392':'No causal conclusion.');
     return {finish:'stop',usage:{completion_tokens:12}};
   }});
   const ask=question=>finalTurn(post({revision:0,question,strategy:'ultra',search:'off'}));
@@ -286,7 +286,9 @@ test('Ultra uses bounded exact arithmetic and never lets a critic rewrite a comp
   assert.equal(exact.calls,0);
   const result=await ask('419 boxes with 37 seeds each. Discard 3 boxes. Answer with the integer only.');
   assert.equal(result.answer,'15392');
-  assert.equal(result.arithmetic.expression,'(419-3)*37');
+  assert.equal(seen[0].reasoning_effort,effort(result.question));
+  assert.equal(result.arithmetic,undefined);
+  assert.equal((await ask('ceil(41/3)+floor(19/2)')).answer,'23');
   const rates=await ask('Audit the cause. A 7 of 8, B 3/5.');
   assert.equal(rates.calls,1);
   assert.equal(rates.arithmetic.ratios[1].percent,'60');
@@ -343,4 +345,23 @@ test('Persistent keeps an objective even when its first reply cannot fit',()=>{
   assert.match(JSON.stringify(c.messages),/signed originals/);
   assert.match(JSON.stringify(c.messages),/green/);
   assert.doesNotMatch(JSON.stringify(c.messages),/Long report/);
+});
+
+test('Ultra sends an independent whole-table result before the model finishes',async t=>{
+  let release;
+  const wait=new Promise(resolve=>{release=resolve;});
+  const {post}=await fixture(t,{complete:async(b,id,sig,emit)=>{
+    await wait;
+    emit('One exception.');return {finish:'stop'};
+  }});
+  const response=await post({revision:0,strategy:'ultra',question:'Did all IDs improve?',
+    documents:[{name:'values.csv',text:'id,before,after\na,1,2\nb,2,1'}]});
+  try {
+    const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
+    const {turn}=JSON.parse((await reader.read()).value);
+    assert.equal(turn.audit.strict_improvement.counterexamples,1);
+    assert.equal(turn.answer,'');
+    release();
+    while (!(await reader.read()).done) {}
+  } finally { release(); }
 });

@@ -1,5 +1,5 @@
 // No Pi session, project tools or implicit filesystem access.
-import { strategies, explore, sketches, arithmetic, literal, integerTask, answer } from './strategies.mjs';
+import { strategies, explore, sketches, arithmetic, literal } from './strategies.mjs';
 import { localEvidence, retrieve } from './chat-search.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { statSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
@@ -109,8 +109,10 @@ export function context(turns, question, sources, budget=96000, coverageWarning=
       'For a semester start question distinguish the first day of lectures (include calendar week) from the administrative start. Unless asked for a short format, give a concise two-column Markdown table with semester start, first lectures, break, last lectures and semester end when supported. Omit unrelated holidays. Cite the calendar.\n' : '') +
     (coverageWarning ? coverageWarning + ' Do not infer anything about missing pages.\n' : '') +
     JSON.stringify(sources.map(({title,passage,url,retrieved,indexed},i)=>({id:i+1,title,url,retrieved,indexed,passage}))) + '\nQuestion\n' : '';
-  const receipt=audit ? 'Independent arithmetic on the complete uploaded table, all rows, no filter. Use only where applicable. This does not validate assumptions. '+JSON.stringify(audit)+'\n' : '';
-  const current = receipt + evidence + question;
+  const receipt=audit ? 'Independent CPU check of the entire uploaded table, all rows, no filter. '+
+    'Use the computed fields directly where applicable. Never estimate totals from excerpts. Check assumptions separately. '+
+    JSON.stringify(audit)+'\n' : '';
+  const current = evidence + receipt + question;
   const left = budget - size(rules) - size(current) - 200;
   if (left < 0) fail(413,'Please shorten this message or the web evidence.');
   const complete = turns.filter(t=>t.finish==='stop');
@@ -160,8 +162,8 @@ async function canPair(signal) {
   try {
     const response=await fetch('http://127.0.0.1:30143/status',{redirect:'error',
       signal:AbortSignal.any([signal,AbortSignal.timeout(500)])});
-    const {roles,power,active,queued,phase}=await response.json();
-    return roles.flash.cap>=2 && phase==='flash ready' && !active && !queued.flash && !queued.qwen &&
+    const {roles,power,active,outstanding,queued,phase}=await response.json();
+    return roles.flash.cap>=2 && phase==='flash ready' && !active && !outstanding && !queued.flash && !queued.qwen &&
       power.pairing===true && !power.pressure && !power.wait && !power.error;
   } catch { return false; }
 }
@@ -292,14 +294,12 @@ export function createChat({dir=join(root,'state','chat'),complete=localCompleti
       const directCalendar=result.provider==='UZH calendar' && effort(question,'auto',false,doc.turns)==='none';
       let level=auto && (cpu || directCalendar) ? 'none' : effort(question,input.effort,web,doc.turns);
       if (result.audit) steps.push(result.audit.observed?'CPU reconstruction':'Check unresolved');
-      const calculate=ultra && !web && !result.notice && integerTask(question);
       // Let CPU checks run alongside generation. Only an entire expression
       // can replace a model call. A ratio is a cross-check, never a premise.
-      const check=ultra && !web && !result.audit && !calculate && !doc.turns.length
+      const check=ultra && !web && !result.audit && !doc.turns.length
         ? arithmetic(question,signal) : undefined;
       const calculation=check && literal(question) ? await check : undefined;
-      if (calculation?.exact || (calculate && auto && level!=='high')) level='none';
-      if (calculation?.exact) steps.push('Exact calculation');
+      if (calculation?.exact) { level='none'; steps.push('Exact calculation'); }
       if (retry) {
         level=input.effort ? level : retry.level;
         steps.push('Resume offline');
@@ -315,7 +315,7 @@ export function createChat({dir=join(root,'state','chat'),complete=localCompleti
         steps.push('Condense');
         messages[0].content+=' An earlier attempt ran out of space. Give the essential result first and compress the explanation.';
       }
-      const turn={strategy,steps,arithmetic:calculation,question,query,search:mode,retrievalMs,...result,omitted,level,model:cpu?'Qwen3.5-4B CPU':'Flash-Next',finish:'interrupted',answer:''};
+      const turn={strategy,steps,arithmetic:calculation,question,query,search:mode,retrievalMs,...result,omitted,level,model:calculation?.exact?'CPU':cpu?'Qwen3.5-4B CPU':'Flash-Next',finish:'interrupted',answer:''};
       doc.turns.push(turn);
       signal.throwIfAborted();
       save(doc);
@@ -332,13 +332,16 @@ export function createChat({dir=join(root,'state','chat'),complete=localCompleti
           if (branched) settings.messages=branched;
         }
         steps.push('answer');
-        const {finish}=await answer(settings,run,delta=>{
+        const emit=delta=>{
           signal.throwIfAborted();
           if (!delta) return;
           turn.firstMs ??= Math.round(performance.now()-started);
           turn.answer+=delta;
           stream({delta});
-        },turn,signal,calculate);
+        };
+        let finish='stop';
+        if (calculation?.exact) emit(calculation.exact);
+        else ({finish}=await run(settings,emit));
         if (check && !calculation) {
           turn.arithmetic=await check;
           if (turn.arithmetic?.ratios) steps.push('Literal ratios');
@@ -410,6 +413,7 @@ if (process.argv[1] === import.meta.filename) {
         for(const line of rows) {
           const frame=JSON.parse(line);
           if(frame.id) console.error(base+'/chat?id='+frame.id);
+          if(frame.turn?.audit) console.error('Whole table · '+JSON.stringify(frame.turn.audit));
           if(frame.delta) process.stdout.write(frame.delta);
           if(frame.done) done=frame.done;
         }
@@ -419,8 +423,6 @@ if (process.argv[1] === import.meta.filename) {
       if (done.strategy!=='standard') console.error(done.strategy+' · '+done.steps.join(' → ')+' · '+done.calls+' calls');
       if (done.omitted) console.error(done.omitted+' earlier turns outside context.');
       if (done.arithmetic) console.error('CPU · '+JSON.stringify(done.arithmetic));
-      if (done.checkWarning) console.error(done.checkWarning);
-      if (done.audit) console.error('Whole table · '+JSON.stringify(done.audit));
       if (done.notice) console.error(done.notice);
       if (done.searches) console.error('Search · '+done.searches.join(' → '));
       if (done.citationWarning) console.error(done.citationWarning);

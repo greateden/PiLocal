@@ -259,5 +259,6 @@ class ProfileEvidence(unittest.TestCase):
         from arithmetic import check
         self.assertEqual(check('(41 − 4) × 9 ÷ 2'), {'exact': '333/2'})
         self.assertEqual(check('0.1 + 0.2'), {'exact': '3/10'})
-        for text in ('x()', '0/0', '2**99', '4//3', '9'*400+'+1', '0.3+inf', '__import__("os")'):
+        self.assertEqual(check('ceil(41/3)+floor(19/2)'), {'exact': '23'})
+        for text in ('floor(2,3)', 'floor(x)', 'ceil(2).real', 'x()', '0/0', '2**99', '4//3', '9'*400+'+1', '0.3+inf', '__import__("os")'):
             self.assertIsNone(check(text))
