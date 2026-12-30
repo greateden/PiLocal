@@ -64,7 +64,7 @@ export function gate(mode, sample) {
   const { temp, fans, memory, battery_plugged, battery_percent } = sample ?? {};
   if (typeof battery_plugged !== 'boolean' || !Number.isFinite(memory?.pressure_level) ||
       ![temp?.gpu_temp_avg, temp?.cpu_temp_avg].every(v => Number.isFinite(v) && v > 0) ||
-      !Array.isArray(fans) || !fans.length || !fans.every(f => Number.isFinite(f.rpm) && f.rpm >= 0))
+      !Array.isArray(fans) || !fans.length || !fans.every(f => Number.isFinite(f?.rpm) && f.rpm >= 0))
     return { error: 'Incomplete macmon telemetry' };
   if (!battery_plugged && mode !== 'battery') return { error: 'AC disconnected. Reconnect or select battery.' };
   if (!battery_plugged && (!Number.isFinite(battery_percent) || battery_percent <= 30))
@@ -112,7 +112,7 @@ export class Power extends EventEmitter {
     return { mode: this.mode, energyMode, plugged, pairing, sampling: !!this.child, duty, rpmLimit: rpm, temperatureLimit: temperature, wait: this.wait, error: this.error,
       sampledAt: this.sampledAt, systemWh: this.samples ? this.joules / 3600 : null,
       measuredSeconds: this.seconds, systemW: this.sample?.sys_power, temperature: this.sample?.temp,
-      rpm: this.sample?.fans?.map(f => f.rpm),
+      rpm: Array.isArray(this.sample?.fans) ? this.sample.fans.map(f => f?.rpm) : undefined,
       pressure: this.sample?.memory?.pressure_level, cooldown: Math.max(0, this.due - Date.now()) / 1000 };
   }
 
@@ -152,7 +152,7 @@ export class Power extends EventEmitter {
 
   observe(sample, now) {
     const dt = (now - this.sampledAt) / 1000;
-    const measured = this.sample && dt > 0 && dt < 6 && Number.isFinite(sample.sys_power) && sample.sys_power > 0;
+    const measured = this.sample && dt > 0 && dt < 6 && Number.isFinite(sample?.sys_power) && sample.sys_power > 0;
     if (measured) {
       this.seconds += dt;
       this.samples++;
@@ -173,11 +173,11 @@ export class Power extends EventEmitter {
       w.seconds += dt;
       w.systemWh = (w.systemWh ?? 0) + dt * sample.sys_power / 3600;
     }
-    if (sample.battery_plugged === false) w.offAC++;
+    if (sample?.battery_plugged === false) w.offAC++;
     if (this.error) w.errors++;
-    const peaks = { cpuC: sample.temp?.cpu_temp_avg, gpuC: sample.temp?.gpu_temp_avg,
-      pressure: sample.memory?.pressure_level,
-      rpm: Array.isArray(sample.fans) ? Math.max(...sample.fans.map(f => f?.rpm)) : undefined };
+    const peaks = { cpuC: sample?.temp?.cpu_temp_avg, gpuC: sample?.temp?.gpu_temp_avg,
+      pressure: sample?.memory?.pressure_level,
+      rpm: Array.isArray(sample?.fans) ? Math.max(...sample.fans.map(f => f?.rpm)) : undefined };
     for (const [key, value] of Object.entries(peaks))
       if (Number.isFinite(value)) w[key] = Math.max(w[key] ?? value, value);
     if (now - w.start >= 60000) this.flush();

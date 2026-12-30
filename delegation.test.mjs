@@ -65,6 +65,22 @@ test("Flash requests carry the project root with session affinity", () => {
   assert.equal(second["x-pi-project"], "/tmp/project-b");
 });
 
+test("Flash and Qwen preserve Unicode and trailing spaces in project affinity", async t => {
+  const h = harness();
+  const path = "/tmp/試驗 100% ";
+  const ctx = h.inSession("unicode", c => c, path);
+  const headers = {};
+  h.handlers.get("before_provider_headers")({ headers }, ctx);
+  const expected = "utf8:" + encodeURIComponent(path);
+  assert.equal(new Headers(headers).get("x-pi-project"), expected);
+  h.handlers.get("before_agent_start")({ prompt: "Use Qwen4 to check the arithmetic." }, ctx);
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    assert.equal(new Headers(init.headers).get("x-pi-project"), expected);
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content: "42" } }] });
+  });
+  await h.tools.get("delegate_qwen").execute("one", { task: "6 * 7" }, undefined, undefined, ctx);
+});
+
 test("session opt-in survives compaction and restoration without leaking to another session", () => {
   const h = harness();
   h.inSession("sample", (ctx) => h.commands.get("qwen-auto").handler("on", ctx));

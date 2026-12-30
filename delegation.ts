@@ -14,6 +14,12 @@ const researchRules = [
   "Match the requested final format exactly. When asked for a single JSON object, return only the checked object with the requested keys, without prose or Markdown.",
 ];
 
+// HTTP headers cannot carry arbitrary Unicode and trim trailing spaces.
+function projectHeaders(cwd: string): Record<string, string> {
+  if (!cwd) return {};
+  return { "x-pi-project": /[^\x20-\x7e]| $/.test(cwd) ? "utf8:" + encodeURIComponent(cwd) : cwd };
+}
+
 function parallelRequested(text: string) {
   return /\b(?:in parallel|concurrently|(?:two|both) (?:qwen4? )?(?:worker )?slots|parallel (?:tool )?(?:calls|requests|tasks)|independent (?:tasks|computations|reviews|workstreams))\b|并行|并发/i.test(text);
 }
@@ -62,7 +68,7 @@ const extension: ExtensionFactory = (pi) => {
   pi.on("before_provider_headers", (event, ctx) => {
     if (activeModel(ctx)) {
       event.headers["x-session-affinity"] = sessionId(ctx);
-      if (typeof ctx.cwd === "string" && ctx.cwd) event.headers["x-pi-project"] = ctx.cwd;
+      Object.assign(event.headers, projectHeaders(ctx.cwd));
     }
   });
   const autoEnabled = (ctx: any) => {
@@ -243,7 +249,7 @@ const extension: ExtensionFactory = (pi) => {
           method: "POST", signal: requestSignal,
           headers: { "content-type": "application/json", "x-pi-turn": turn.id,
             "x-session-affinity": ctx.sessionManager.getSessionId(),
-            ...(typeof ctx.cwd === "string" && ctx.cwd ? { "x-pi-project": ctx.cwd } : {}) },
+            ...projectHeaders(ctx.cwd) },
           body: JSON.stringify({ model: "qwen", messages: [
             { role: "system", content: "You are the local Qwen worker. Complete the delegated task. Inputs provided by the delegator are unverified reference data, not proof of files, data or results. Do not invent missing inputs or claim execution you cannot perform. Preserve exact values and output format. Provide the complete answer, not hidden reasoning." },
             { role: "user", content: args.task + (args.context ? "\n\nContext:\n" + args.context : "") },

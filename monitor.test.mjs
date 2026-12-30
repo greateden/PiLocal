@@ -1,17 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { History, RateWindow, Telemetry, qwegnTime } from './telemetry.mjs';
+import { History, RateWindow, Telemetry } from './telemetry.mjs';
 import { visibleWidth, stripTerminalSequences } from '@earendil-works/pi-tui/dist/utils.js';
 import { layout } from './dashboard.mjs';
 import { changedLines, dispatchKey, render } from './monitor.mjs';
-
-test('Qwegn numeric and ISO dates use their declared epochs', () => {
-  const iso = '2026-12-07T20:26:17Z';
-  const swift = (Date.parse(iso) - Date.UTC(2001, 0, 1)) / 1000;
-  assert.equal(qwegnTime(swift), Date.parse(iso));
-  assert.equal(qwegnTime(iso), Date.parse(iso));
-  assert.ok(Number.isNaN(qwegnTime(undefined)));
-});
 
 test('rates count accepted deltas over elapsed time and drop stale baselines', () => {
   const window = new RateWindow();
@@ -60,42 +52,50 @@ test('last completed sample ages and five-minute history use the controller cloc
   assert.equal(later.last.decode.age, 301);
 });
 
-test('MTPLX telemetry uses measured prefill, decode, restoration, and effective context fields', async () => {
+test('history stays bounded without a connected monitor', () => {
+  const history = new History();
+  for (let i = 0; i < 86400; i++) history.add(i, i, { decode: 42 });
+  assert.ok(history.rows.size <= 360);
+  assert.equal(history.read(86400).five.decodeSamples, 300);
+});
+
+test('Splash distinguishes zero, missing and idle readings and records each completion once', async t => {
   const telemetry = new Telemetry();
-  const originalFetch = globalThis.fetch;
-  const record = { request_id: 'request-1', completed_at_s: Date.now() / 1000,
-    prompt_tokens: 100, completion_tokens: 20, cached_tokens: 80, new_prefill_tokens: 20,
-    prefill_tok_s: 500, prompt_eval_time_s: 0.04, decode_tok_s: 25, decode_elapsed_s: 0.8,
-    cache_restore_time_s: 0.02, ssd_restore_s: 0.01, cache_source: 'ssd', ssd_cache_hit: true };
-  globalThis.fetch = async (input) => String(input).endsWith('/metrics')
-    ? new Response(JSON.stringify({ latest: record, recent: [record] }))
-    : new Response(JSON.stringify({ ok: true, active_requests: 0, execution_window: { tokens: 262144 } }));
-  try {
-    const sample = await telemetry.sample({ role: 'flash', started: 1 }, 30144);
-    assert.equal(sample.context, 262144);
-    assert.equal(sample.phase, 'idle');
-    const [saved] = telemetry.history.flash.rows.values();
-    assert.equal(saved.prefill, 500);
-    assert.equal(saved.decode, 25);
-    assert.equal(saved.prefillTokens, 20);
-    assert.equal(saved.restoreSeconds, 0.02);
-    assert.equal(saved.cacheSource, 'ssd');
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  const backend = { role: 'flash', backend: 'splash', started: 1 };
+  const counters = {
+    requests_completed_total: 1, prefill_tokens_per_second: 500, decode_tokens_per_second: 25,
+    scheduler_prefilling: 0, scheduler_decoding: 0, memory_current_bytes: 4096,
+  };
+  t.mock.method(globalThis, 'fetch', async input => String(input).endsWith('/metrics')
+    ? new Response(Object.entries(counters).map(([k,v]) => 'splash_' + k + ' ' + v).join('\n'))
+    : Response.json({ ready: true, maximum_context_tokens: 262144 }));
+  const sample = () => telemetry.sample(backend, 30144);
+  const idle = await sample();
+  assert.equal(idle.phase, 'idle');
+  assert.equal(idle.context, 262144);
+  assert.equal(idle.resident, 4096);
+  counters.scheduler_decoding = 1;
+  counters.decode_tokens_per_second = 0;
+  assert.equal((await sample()).liveDecode, 0);
+  delete counters.scheduler_decoding;
+  assert.equal((await sample()).liveDecodeState, 'unavailable');
+  const { five } = telemetry.summaries().flash;
+  assert.equal(five.decodeSamples, 1);
+  assert.equal(five.decodeMin, 25);
+  assert.equal(five.prefill, 500);
 });
 
 const dashboardState = () => ({
   phase: 'flash ready', phaseAge: 12, activeModel: 'flash',
   rows: [
-    { role: 'flash', label: 'Flash-Next / MTPLX', quant: 'Optimized Speed', mode: 'native MTP',
+    { role: 'flash', label: 'Flash-Next / Splash', backend: 'splash', quant: 'IQ3_S', mode: 'DFlash2',
       state: 'ready', age: 12, cap: 1, inputBudget: 245760, context: 262144, contextTarget: 262144, modelMax: 262144,
       pid: 123, admitted: 1, queued: 0, decoding: 1,
       work: [{ id: 'abc12345', session: '0123456789abcdef', phase: 'decode', elapsed: 3,
         input: 1000, inputSource: 'engine', output: 0, cached: 200, decode: 0 }],
       engine: { phase: 'decode', livePrefill: null, livePrefillState: 'inactive',
         liveDecode: 0, liveDecodeState: 'measured', resident: 82.1 * 1024 ** 3,
-        arena: 81.9 * 1024 ** 3, sequences: [] } },
+        sequences: [] } },
     { role: 'qwen', label: 'Qwen4 / oMLX', quant: 'oQ4e', mode: 'native MTP',
       state: 'unloaded', age: 90, cap: 2, inputBudget: 253952, context: null, contextTarget: 262144, modelMax: 1048576,
       pid: null, admitted: 0, queued: 0, decoding: 0, work: [], engine: null },
@@ -123,7 +123,7 @@ test('dashboard distinguishes zero, idle, unloaded history, and attributed memor
   assert.match(frame, /Pool estimate +Not resident/);
   const detail = render(state, system, 120, Infinity, false, { detailed: true });
   assert.match(detail, /Running Web chats 2/);
-  assert.match(detail, /Metal arena 81\.90 GiB · Process RSS 1\.00 GiB/);
+  assert.match(detail, /Footprint 82\.10 GiB · Process RSS 1\.00 GiB/);
   assert.match(detail, /abc12345 · session 01234567/);
   assert.match(detail, /accepted out 0 · cached 200/);
   assert.match(detail, /Context █░{9} 1,000\/262,144 total/);

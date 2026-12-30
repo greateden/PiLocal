@@ -68,3 +68,18 @@ test('a new sample wakes admission and a source change during the mode probe fai
   assert.equal(p.listenerCount('sample'), 0);
   assert.equal(p.wait, null);
 });
+
+test('malformed fan readings block admission but leave status readable', async () => {
+  const p = new Power();
+  Object.assign(p, { mode: 'day', child: {} });
+  for (const fans of [[null], {}, [], [{ rpm: -1 }]]) {
+    p.observe({ ...normal, fans }, Date.now());
+    assert.match(p.status.error, /Incomplete/);
+    assert.equal(p.status.pairing, false);
+    await assert.rejects(p.admit(() => false), /Incomplete/);
+  }
+  p.observe(normal, Date.now());
+  assert.equal(p.status.error, null);
+  assert.deepEqual(p.status.rpm, [0]);
+  await p.admit(() => false);
+});

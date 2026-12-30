@@ -217,7 +217,7 @@ function diagnostics(state, system, rows) {
       ' · Queued ' + count(r.queued) + ' · Decoding ' + count(r.decoding),
       'Input budget ' + count(r.inputBudget) + ' · Effective context ' + count(r.context) +
       ' · Configured target ' + count(r.contextTarget) + ' · Model maximum ' + count(r.modelMax),
-      (r.role === 'flash' ? 'Footprint ' + gib(r.engine?.resident) + ' · Metal arena ' + gib(r.engine?.arena) :
+      (r.role === 'flash' ? 'Footprint ' + gib(r.engine?.resident) :
         'Pool estimate ' + gib(r.engine?.allocation)) + ' · Process RSS ' + gib(system.rss?.[r.role]) + ' · PID ' + (r.pid ?? dash));
     for (const key of ['prefill', 'decode']) {
       const last = hist.last?.[key];

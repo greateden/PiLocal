@@ -4,11 +4,6 @@ const rate = (value) => Number.isFinite(value) && value > 0 ? value : null;
 const measuredRate = (value) => Number.isFinite(value) && value >= 0 ? value : null;
 const clock = () => performance.now() / 1000;
 const retained = 300;
-const swiftEpochMs = Date.UTC(2001, 0, 1);
-
-export function qwegnTime(value) {
-  return typeof value === 'number' ? swiftEpochMs + value * 1000 : Date.parse(value);
-}
 
 export async function getJSON(url, timeout = 650) {
   try {
@@ -26,11 +21,10 @@ async function getText(url, timeout = 650) {
   return null;
 }
 
-function metricValue(text, name) {
-  const line = text?.split('\n').find((row) => row.startsWith(name + ' '));
-  if (!line) return null;
-  const value = Number(line.slice(name.length + 1));
-  return Number.isFinite(value) ? value : null;
+function metricValue(lines, name) {
+  const prefix = name + ' ';
+  const raw = lines.find(row => row.startsWith(prefix))?.slice(prefix.length).trim();
+  return raw && Number.isFinite(Number(raw)) ? Number(raw) : null;
 }
 
 // Accepted-count deltas on the same process and request. Reset on a new
@@ -55,7 +49,13 @@ export class RateWindow {
 export class History {
   rows = new Map();
   last = {};
+  nextSweep = 0;
   add(key, at, values) {
+    // Completions arrive even when nobody opens the monitor.
+    if (at >= this.nextSweep) {
+      for (const [id, row] of this.rows) if (at - row.at > retained) this.rows.delete(id);
+      this.nextSweep = at + 60;
+    }
     if (this.rows.has(key)) return;
     // Always use the controller's monotonic timeline for retention.
     const sample = { ...values, at };
@@ -99,58 +99,33 @@ export class Telemetry {
   async sample(backend, port) {
     const origin = 'http://127.0.0.1:' + port;
     if (backend.role === 'flash') {
-      if (backend.backend === 'splash') {
-        const [metrics, status] = await Promise.all([
-          getText(origin + '/metrics'), getJSON(origin + '/status'),
-        ]);
-        if (!metrics || !status?.ready) return null;
-        const completed = metricValue(metrics, 'splash_requests_completed_total');
-        const prefill = metricValue(metrics, 'splash_prefill_tokens_per_second');
-        const decode = metricValue(metrics, 'splash_decode_tokens_per_second');
-        if (completed !== null && completed !== backend.splashCompleted && completed > 0) {
-          this.history.flash.add(backend.started + '/splash/' + completed, clock(), {
-            id: 'splash-' + completed, prefill: rate(prefill), decode: rate(decode),
-          });
-        }
-        backend.splashCompleted = completed;
-        const isPrefilling = metricValue(metrics, 'splash_scheduler_prefilling') > 0;
-        const decoding = metricValue(metrics, 'splash_scheduler_decoding');
-        const isDecoding = decoding > 0;
-        const phase = isDecoding ? 'decode' : isPrefilling ? 'prefill' : 'idle';
-        const memory = metricValue(metrics, 'splash_memory_current_bytes');
-        return {
-          phase, decoding,
-          livePrefill: isPrefilling ? rate(prefill) : null,
-          liveDecode: isDecoding ? rate(decode) : null,
-          livePrefillState: isPrefilling ? 'measured' : 'idle',
-          liveDecodeState: isDecoding ? 'measured' : 'idle',
-          context: status.maximum_context_tokens,
-          resident: memory, allocation: memory,
-        };
-      }
-      const [metrics, health] = await Promise.all([
-        getJSON(origin + '/metrics'), getJSON(origin + '/health'),
+      const [text, status] = await Promise.all([
+        getText(origin + '/metrics'), getJSON(origin + '/status'),
       ]);
-      const now = clock();
-      for (const record of metrics?.recent ?? (metrics?.latest ? [metrics.latest] : [])) {
-        if (!record.request_id || !Number.isFinite(record.completed_at_s)) continue;
-        const age = Math.max(0, Date.now() / 1000 - record.completed_at_s);
-        this.history.flash.add(backend.started + '/' + record.request_id, now - age, {
-          id: record.request_id, input: record.prompt_tokens, output: record.completion_tokens,
-          cached: record.cached_tokens, prefill: rate(record.prefill_tok_s),
-          prefillTokens: record.new_prefill_tokens, prefillSeconds: record.prompt_eval_time_s,
-          decode: rate(record.decode_tok_s), decodeSeconds: record.decode_elapsed_s,
-          restoreSeconds: record.cache_restore_time_s, ssdRestoreSeconds: record.ssd_restore_s,
-          cacheSource: record.cache_source, ssdCacheHit: record.ssd_cache_hit,
+      if (!text || !status?.ready) return null;
+      const metrics = text.split('\n').filter(line => line.startsWith('splash_'));
+      const completed = metricValue(metrics, 'splash_requests_completed_total');
+      const prefill = metricValue(metrics, 'splash_prefill_tokens_per_second');
+      const decode = metricValue(metrics, 'splash_decode_tokens_per_second');
+      if (completed !== null && completed !== backend.splashCompleted && completed > 0) {
+        this.history.flash.add(backend.started + '/splash/' + completed, clock(), {
+          id: 'splash-' + completed, prefill: rate(prefill), decode: rate(decode),
         });
       }
-      if (!health?.ok) return null;
-      const active = Number(health.active_requests) > 0;
-      return { phase: active ? 'working' : 'idle', decoding: active ? null : 0,
-        livePrefill: null, liveDecode: null,
-        livePrefillState: active ? 'unavailable' : 'idle',
-        liveDecodeState: active ? 'unavailable' : 'idle',
-        context: health.execution_window?.tokens ?? health.context_window,
+      backend.splashCompleted = completed;
+      const prefilling = metricValue(metrics, 'splash_scheduler_prefilling');
+      const decoding = metricValue(metrics, 'splash_scheduler_decoding');
+      const isDecoding = decoding > 0;
+      const phase = isDecoding ? 'decode' : prefilling > 0 ? 'prefill' : prefilling === 0 && decoding === 0 ? 'idle' : null;
+      const memory = metricValue(metrics, 'splash_memory_current_bytes');
+      return {
+        phase, decoding,
+        livePrefill: prefilling > 0 ? measuredRate(prefill) : null,
+        liveDecode: isDecoding ? measuredRate(decode) : null,
+        livePrefillState: prefilling === null ? 'unavailable' : prefilling > 0 ? 'measured' : 'idle',
+        liveDecodeState: decoding === null ? 'unavailable' : isDecoding ? 'measured' : 'idle',
+        context: status.maximum_context_tokens,
+        resident: memory, allocation: memory,
       };
     }
 

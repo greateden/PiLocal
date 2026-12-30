@@ -36,7 +36,7 @@ const modelStates = Object.fromEntries(Object.keys(roles).map((role) =>
   [role, { state: 'unloaded', since: now() }]));
 const suspensionPath = join(root, 'state/model-suspension.json');
 let suspension = { paused: false, roles: [] };
-try { suspension = JSON.parse(readFileSync(suspensionPath, 'utf8')); }
+try { if (import.meta.main) suspension = JSON.parse(readFileSync(suspensionPath, 'utf8')); }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
 let modelOperation = null;
 const suspended = (role) => suspension.paused || suspension.roles.includes(role);
@@ -310,6 +310,44 @@ function outputBudget(role, body) {
   return maxTokens;
 }
 
+// Validate before queue admission. A malformed request must never swap or restart a model.
+export async function readRequest(req) {
+  let payload = '', bytes = 0;
+  req.setEncoding('utf8');
+  for await (const part of req) {
+    bytes += Buffer.byteLength(part);
+    if (bytes > 4_000_000) throw new HttpError(413, 'Request exceeds 4 MB');
+    payload += part;
+  }
+  const body = JSON.parse(payload);
+  const role = body?.model;
+  if (typeof role !== 'string' || !Object.hasOwn(roles, role) ||
+      !Array.isArray(body.messages) || !body.messages.length ||
+      body.messages.some(message => typeof message?.role !== 'string')) {
+    throw new HttpError(400, 'Provide flash or qwen and a non-empty list of messages with roles');
+  }
+  if (body.tools != null && (!Array.isArray(body.tools) ||
+      body.tools.some(tool => typeof tool?.function?.name !== 'string'))) {
+    throw new HttpError(400, 'Expected an array of named function tools');
+  }
+  let project = req.headers['x-pi-project'];
+  if (project?.startsWith('utf8:')) {
+    try { project = decodeURIComponent(project.slice(5)); }
+    catch { throw new HttpError(400, 'Invalid project path encoding'); }
+  }
+  if (project !== undefined && (!isAbsolute(project) || project.includes('\0') || Buffer.byteLength(project) > 4096))
+    throw new HttpError(400, 'x-pi-project must be an absolute project path of at most 4 KiB');
+  const chat = req.headers['x-pi-chat'] === '1';
+  if (chat && (role !== 'flash' || project !== undefined || body.tools || body.tool_choice))
+    throw new HttpError(400, 'Chat accepts plain Flash messages only');
+  const effort = body.reasoning_effort ?? roles[role].reasoningEffort;
+  if (role === 'flash' && !['low', 'medium', 'high', 'xhigh'].includes(effort) && !(chat && effort === 'none'))
+    throw new HttpError(400, 'Invalid Flash reasoning effort');
+  const raw = req.headers['x-session-affinity'];
+  return { role, body, chat, maxTokens: outputBudget(role, body),
+    session: scopedSessionReference(raw, project), webSession: sessionReference(raw) };
+}
+
 function buildPayload(job) {
   const { role, body } = job;
   const config = roles[role];
@@ -323,16 +361,12 @@ function buildPayload(job) {
   }
   if (role === 'flash') {
     const effort = body.reasoning_effort ?? config.reasoningEffort;
-    if (!['low', 'medium', 'high', 'xhigh'].includes(effort) && !(job.chat && effort === 'none')) {
-      throw new HttpError(400, 'reasoning_effort must be low, medium, high or xhigh');
-    }
     payload.enable_thinking = effort !== 'none';
     payload.reasoning_effort = effort;
     // Leave room for the visible answer or a tool call even on hard tasks.
     if (config.backend === 'splash' && payload.enable_thinking && job.maxTokens >= 128) {
       payload.thinking_token_budget = thinkingBudget(power.mode, job);
     }
-    if (job.session) payload.session_id = job.session;
   } else {
     // Delegated code/data tasks need the output budget for the answer, not hidden
     // reasoning. Other Qwen clients retain the configured thinking default.
@@ -786,34 +820,14 @@ const server = createServer(async (req, res) => {
     return reply(res, 503, { error: { message: cooling.status.error ?? 'Cooling is initialising.' } });
   }
   try {
-    let payload = '';
-    // Keep multibyte research inputs intact across HTTP chunk boundaries.
-    req.setEncoding('utf8');
-    for await (const part of req) {
-      payload += part;
-      if (payload.length > 4_000_000) throw new HttpError(413, '请求超过 4 MB');
-    }
-    const body = JSON.parse(payload);
-    const role = body.model;
-    if (!Object.hasOwn(roles, role) || !Array.isArray(body.messages) || !body.messages.length) {
-      throw new HttpError(400, '请提供 flash 或 qwen 以及非空 messages');
-    }
-    const projectRoot = req.headers['x-pi-project'];
-    if (projectRoot !== undefined &&
-      (typeof projectRoot !== 'string' || projectRoot.length > 4096 || !isAbsolute(projectRoot))) {
-      throw new HttpError(400, 'x-pi-project must be an absolute project path under 4 KiB');
-    }
+    const { role, body, maxTokens, chat, session, webSession } = await readRequest(req);
     const id = randomUUID();
-    const maxTokens = outputBudget(role, body);
-    const chat = req.headers['x-pi-chat'] === '1';
-    if (chat && (role !== 'flash' || projectRoot !== undefined || body.tools || body.tool_choice))
-      throw new HttpError(400, 'Chat accepts plain Flash messages only');
+    if (shuttingDown) throw new HttpError(503, 'Controller stopping');
     if (chat && suspended(role)) throw new HttpError(409, 'Flash is suspended');
     if (changingProfile) throw new HttpError(503, 'Profile change in progress');
     if (res.destroyed) return;
     const job = { body, res, role, id, maxTokens, chat, cancelled: false, abortController: new AbortController(), created: now(),
-      session: scopedSessionReference(req.headers['x-session-affinity'], projectRoot),
-      webSession: sessionReference(req.headers['x-session-affinity']) };
+      session, webSession };
     stage(job, 'queued');
     jobs.set(id, job);
     const reference = req.headers['x-pi-turn'];
@@ -839,9 +853,8 @@ const server = createServer(async (req, res) => {
     reply(res, error.status ?? 400, { error: { message: error.message } });
   }
 });
-server.requestTimeout = 0;
 let coolingTimer;
-server.listen(30143, '127.0.0.1', async () => {
+if (import.meta.main) server.listen(30143, '127.0.0.1', async () => {
   try {
     power.select(process.env.PI_LOCAL_PROFILE || 'standard');
     await cooling.start(coolingMode(power.mode));
@@ -872,6 +885,6 @@ async function shutdown() {
   await restoration;
   log('stopped', { coolingError: cooling.status.error });
 }
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
-process.on('SIGHUP', shutdown);
+if (import.meta.main) {
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, shutdown);
+}
